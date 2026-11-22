@@ -43,6 +43,24 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(len(prom),12)
         self.assertTrue(all('namespace="sentrix"' in r.url.params['query'] for r in prom))
         self.assertTrue(all(r.url.params['step']=='5' for r in prom))
+    def test_reference_file_fetches_only_the_live_target_and_rejects_future_rows(self):
+        source = Telemetry(self.config, models, httpx.MockTransport(self.handler))
+        reference = source.capture_reference(1)
+        expected = source.prepare(self.request)
+        path = Path(self.temp.name) / 'baseline.json'
+        path.write_text(json.dumps(reference))
+        self.config.write_text(json.dumps({'1': self.item | {'baselineFile': str(path)}}))
+        self.responses.clear()
+        actual = Telemetry(self.config, models, httpx.MockTransport(self.handler)).prepare(self.request)
+        self.assertEqual(actual, expected)
+        prom = [r for r in self.responses if r.url.host == 'prom']
+        self.assertEqual(len(prom), 6)
+        self.assertTrue(all(r.url.params['start']=='1300' for r in prom))
+        reference['metrics'][0]['t'] = 1300
+        path.write_text(json.dumps(reference))
+        with self.assertRaisesRegex(ValueError,'outside reference interval'):
+            Telemetry(self.config, models)
+
     def test_sparse_metrics_stop_before_spans_or_logs(self):
         def sparse(request):
             self.assertEqual(request.url.host, 'prom')
@@ -135,6 +153,18 @@ class QueryTests(unittest.TestCase):
                 Telemetry(self.config, models, httpx.MockTransport(handle)).prepare(self.request)
         self.assertIn('provider=tempo operation=/api/search category=ReadTimeout', log.output[0])
         self.assertNotIn('redacted-request-value', log.output[0])
+
+    def test_transient_timeout_retries_the_same_read(self):
+        attempts = []
+        def handle(request):
+            attempts.append(str(request.url))
+            if len(attempts) == 1:
+                raise httpx.ReadTimeout('temporary')
+            return self.handler(request)
+        with self.assertLogs('telemetry', level='WARNING'):
+            result = Telemetry(self.config, models, httpx.MockTransport(handle)).prepare(self.request)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertIn('detection', result)
 
     def test_invalid_json_reports_decode_stage(self):
         transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b'invalid'))

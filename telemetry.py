@@ -1,4 +1,5 @@
 """Bounded, analysis-only store queries; display APIs are deliberately not reused."""
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import base64
@@ -16,8 +17,9 @@ from sentrix_features import FeatureUnavailable, finish_window, prepare_metric_w
 from sentrix_features.frozen.schema import CANDIDATES
 
 class Telemetry:
-    def __init__(self, config_path, models, transport=None):
+    def __init__(self, config_path, models, transport=None, *, load_references=True):
         self.config=json.loads(Path(config_path).read_text())
+        self.references = {}
         self.models=models
         self.transport=transport
         if not isinstance(self.config,dict):
@@ -35,17 +37,33 @@ class Telemetry:
             if a.utcoffset() is None or b.utcoffset() is None or not 300<=(b-a).total_seconds()<=600 or item.get('baselineApproved') is not True:
                 raise ValueError('A 5–10 minute operator-approved healthy baseline is required')
 
-    def prepare(self,request):
-        item=self.config.get(str(request.environmentId))
-        if not item or item['namespace']!=request.namespace:
-            raise FeatureUnavailable('TELEMETRY_ENVIRONMENT_NOT_CONFIGURED')
-        a,b=(datetime.fromisoformat(item[n].replace('Z','+00:00')).timestamp() for n in ('baselineStart','baselineEnd'))
-        start,end=request.windowStart.timestamp(),request.windowEnd.timestamp()
-        if b>start:
-            raise FeatureUnavailable('BASELINE_OVERLAPS_ANALYSIS')
-        deadline=time.monotonic()+45
+            if load_references and item.get('baselineFile'):
+                with Path(item['baselineFile']).open('rb') as stream:
+                    content = stream.read(16*1024*1024 + 1)
+                if len(content) > 16*1024*1024:
+                    raise ValueError('Baseline file is too large')
+                data = json.loads(content)
+                expected = self.reference_identity(int(key), item)
+                if any(data.get(field) != value for field, value in expected.items()):
+                    raise ValueError('Baseline does not match telemetry configuration')
+                for kind in ('metrics', 'spans', 'logs'):
+                    rows = data.get(kind)
+                    if not isinstance(rows, list) or any(not a.timestamp() <= row['t'] < b.timestamp() for row in rows):
+                        raise ValueError('Baseline rows outside reference interval')
+                self.references[key] = data
+
+    @staticmethod
+    def reference_identity(environment_id, item):
+        return {'environmentId': environment_id, 'namespace': item['namespace'],
+                'baselineStart': item['baselineStart'], 'baselineEnd': item['baselineEnd'],
+                'httpEntryService': item.get('httpEntryService'),
+                'sources': {k: item[k] for k in ('prometheus', 'tempo', 'loki')}}
+
+    @contextmanager
+    def reader(self, item, job_id, budget):
+        deadline=time.monotonic()+budget
         with httpx.Client(timeout=8,follow_redirects=False,transport=self.transport) as client:
-            def get(provider,path,params):
+            def read(provider,path,params):
                 if time.monotonic()>deadline:
                     raise FeatureUnavailable('TELEMETRY_BUDGET_EXCEEDED')
                 operation = 'trace_detail' if path.startswith('/api/v2/traces/') else path
@@ -53,7 +71,7 @@ class Telemetry:
                 def upstream_error(category, status=None):
                     logging.getLogger(__name__).warning(
                         'Telemetry query failed provider=%s operation=%s category=%s status=%s job=%s',
-                        provider, operation, category, status, request.jobId
+                        provider, operation, category, status, job_id
                     )
                     return FeatureUnavailable('TELEMETRY_UPSTREAM_ERROR')
 
@@ -70,19 +88,51 @@ class Telemetry:
                                 raise FeatureUnavailable('TELEMETRY_QUERY_LIMIT')
                             chunks.append(chunk)
                 except httpx.HTTPError as error:
-                    raise upstream_error(type(error).__name__) from None
+                    raise upstream_error(type(error).__name__) from error
                 try:
                     return json.loads(b''.join(chunks))
                 except ValueError:
                     raise upstream_error('invalid_json') from None
-            intervals = ((a, b), (start, end))
-            metrics = []
+            def get(provider, path, params):
+                try:
+                    return read(provider, path, params)
+                except FeatureUnavailable as error:
+                    retryable = isinstance(error.__cause__, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+                    if not retryable or deadline - time.monotonic() < 8:
+                        raise
+                return read(provider, path, params)
+            yield get
+
+    def capture_reference(self, environment_id):
+        item = self.config[str(environment_id)]
+        a, b = (datetime.fromisoformat(item[n].replace('Z','+00:00')).timestamp()
+                for n in ('baselineStart', 'baselineEnd'))
+        data = self.reference_identity(environment_id, item)
+        with self.reader(item, 'baseline', 300) as get:
+            data['metrics'] = self.metrics(get, item['namespace'], a, b)
+            data['logs'] = self.logs(get, item['namespace'], a, b)
+            data['spans'] = self.spans(get, item['namespace'], a, b, item.get('httpEntryService'))
+        return data
+
+    def prepare(self,request):
+        item=self.config.get(str(request.environmentId))
+        if not item or item['namespace']!=request.namespace:
+            raise FeatureUnavailable('TELEMETRY_ENVIRONMENT_NOT_CONFIGURED')
+        a,b=(datetime.fromisoformat(item[n].replace('Z','+00:00')).timestamp() for n in ('baselineStart','baselineEnd'))
+        start,end=request.windowStart.timestamp(),request.windowEnd.timestamp()
+        if b>start:
+            raise FeatureUnavailable('BASELINE_OVERLAPS_ANALYSIS')
+        with self.reader(item, request.jobId, 45) as get:
+            reference = self.references.get(str(request.environmentId))
+            intervals = ((start, end),) if reference is not None else ((a, b), (start, end))
+            metrics = list(reference['metrics']) if reference is not None else []
             for lo, hi in intervals:
                 metrics.extend(self.metrics(get, item['namespace'], lo, hi))
             metric_window = prepare_metric_window(
                 pd.DataFrame(metrics, columns=['t', 'service', 'signal', 'value']), start, end, a, b
             )
-            spans, logs = [], []
+            spans = list(reference['spans']) if reference is not None else []
+            logs = list(reference['logs']) if reference is not None else []
             for lo, hi in intervals:
                 spans.extend(self.spans(get, item['namespace'], lo, hi, item.get('httpEntryService')))
                 logs.extend(self.logs(get, item['namespace'], lo, hi))

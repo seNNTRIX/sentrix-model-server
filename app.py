@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -130,6 +131,7 @@ def create_app(model_dir=None, feature_dir=None):
                     features=app.state.telemetry.prepare(request)
                     output=app.state.models.score(FeatureInput.model_validate(features))
                     result.update(score=output['detectionScore'],abstainReason=output['reason'])
+                    logging.getLogger('uvicorn.error').info('Inference job=%s end=%s score=%s', request.jobId, request.windowEnd.isoformat(), result['score'])
                 except FeatureUnavailable as failure:
                     result['abstainReason']=str(failure)
                 except (ValueError,KeyError,TypeError,AttributeError,IndexError,OverflowError,HTTPException):

@@ -104,6 +104,7 @@ export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
 `telemetry.example.json`을 복사해 실제 환경·namespace·저장소 주소와 정상 기준 구간을 설정한다.
 기준 구간은 운영자가 확인한 과거5~10분이며 baselineApproved=true가 필요하다.
 예시 구간을 그대로 승인하면 안 된다. 분석 시각보다 뒤인 기준선은 거부한다.
+같은 기준선을 재사용하려면 `.venv/bin/python prepare_baseline.py telemetry.json 1 /absolute/path/reference.json`으로 원본을 캡처한 뒤 환경 설정의 `baselineFile`에 그 절대 경로를 넣고 서버를 시작한다. 파일에는 관측 자료가 있으므로 접근이 제한된 위치에 보관한다. 서버가 환경·저장소·기준 시간과 행 시각을 확인한다. 대상 30초는 매 요청마다 세 저장소에서 조회한다.
 설정은 서버 운영자 파일에서만 읽고 API 요청으로 저장소 URL을 받지 않는다.
 
 - Prometheus 전용 query_range:5초 격자, 원본 최근5초 시각 조건,60초 counter rate,
@@ -117,7 +118,7 @@ export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
   동시상세조회4개. 검색 상한 또는 부분검색이면 최소15초 구간까지 분할 조회하며 검색 요청은 최대16회다. 최대45초 부근에 이미 진행 중인 조회는8초 이내 추가 대기할 수 있다.
   Java timeout을60초로 설정한다. 상한 도달 시 부분 데이터를 정상 특징으로 사용하지 않는다.
 - 조회 실패 시 서버 로그에서 분석 작업 ID(job)로 저장소(provider), 요청 종류(operation), HTTP 상태 또는 전송 오류 종류를 확인할 수 있다. 검색식·주소·trace ID·원문 응답은 기록하지 않는다.
-  HTTP 실패 시 기존 API 사유는 `TELEMETRY_UPSTREAM_ERROR`다. 4MiB 초과는 `TELEMETRY_QUERY_LIMIT`, 전체 시간 초과를 확인한 경우는 `TELEMETRY_BUDGET_EXCEEDED`로 구분한다. 트레이스 상세 요청 하나가 실패하면 아직 시작하지 않은 상세 조회를 취소한다.
+  HTTP 실패 시 기존 API 사유는 `TELEMETRY_UPSTREAM_ERROR`다. 4MiB 초과는 `TELEMETRY_QUERY_LIMIT`, 전체 시간 초과를 확인한 경우는 `TELEMETRY_BUDGET_EXCEEDED`로 구분한다. 전송 시간 초과·일시적인 연결 오류는 8초 이상 예산이 남았을 때 동일한 GET을 한 번 재시도한다. 트레이스 상세 요청 하나가 실패하면 아직 시작하지 않은 상세 조회를 취소한다.
 - 원본 저장소 쿼리 성공은 전체 계측 완전성의 보장이 아니다. 비계측 서비스·로그 누락 등은 결측으로 남는다.
 - 온라인 준비가 성공하면 실제 모델 점수를 계산한다. 경보 기준값·2개 연속 구간 상태 관리가 남아
   decision은 여전히 ABSTAIN/CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED다.
