@@ -25,12 +25,14 @@ class Telemetry:
         for key,item in self.config.items():
             if not key.isdigit() or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',item['namespace']):
                 raise ValueError('Invalid telemetry environment')
+            if 'httpEntryService' in item and item['httpEntryService'] not in CANDIDATES:
+                raise ValueError('Invalid HTTP entry service')
             for name in ('prometheus','tempo','loki'):
                 u=urlsplit(item[name])
                 if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment or '..' in u.path:
                     raise ValueError('Invalid telemetry endpoint')
             a,b=(datetime.fromisoformat(item[n].replace('Z','+00:00')) for n in ('baselineStart','baselineEnd'))
-            if a.utcoffset() is None or b.utcoffset() is None or not 300<=(b-a).total_seconds()<=600 or not item.get('baselineApproved',False):
+            if a.utcoffset() is None or b.utcoffset() is None or not 300<=(b-a).total_seconds()<=600 or item.get('baselineApproved') is not True:
                 raise ValueError('A 5–10 minute operator-approved healthy baseline is required')
 
     def prepare(self,request):
@@ -82,7 +84,7 @@ class Telemetry:
             )
             spans, logs = [], []
             for lo, hi in intervals:
-                spans.extend(self.spans(get, item['namespace'], lo, hi))
+                spans.extend(self.spans(get, item['namespace'], lo, hi, item.get('httpEntryService')))
                 logs.extend(self.logs(get, item['namespace'], lo, hi))
         return finish_window(
             metric_window,
@@ -102,14 +104,14 @@ class Telemetry:
         def metric(name,rate=False):
             selector=name+'{'+labels+',pod!="",container!="",container!="POD"}'
             value='rate('+selector+'[60s])' if rate else selector
-            return 'sum by(namespace,pod)(max by(namespace,pod,container)(('+value+') and (time()-timestamp('+selector+')<=5)))'
+            return 'sum by(namespace,pod)(max by(namespace,pod,container)(('+value+') and (time()-timestamp('+selector+')<5)))'
         cpu=deploy(metric('container_cpu_usage_seconds_total',True))
         memory=deploy(metric('container_memory_working_set_bytes'))
         limits={r:deploy('sum by(namespace,pod)(max by(namespace,pod,container)(kube_pod_container_resource_limits{'+labels+',resource="'+r+'"}))') for r in ('cpu','memory')}
         result={'cpu_cores':cpu,'cpu_limit_ratio':'('+cpu+') / ('+limits['cpu']+'>0)','mem_limit_ratio':'('+memory+') / ('+limits['memory']+'>0)'}
         def network(name):
             selector=name+'{'+labels+',pod!="",interface!="lo"}'
-            return deploy('sum by(namespace,pod)(max by(namespace,pod,interface)((rate('+selector+'[60s])) and (time()-timestamp('+selector+')<=5)))')
+            return deploy('sum by(namespace,pod)(max by(namespace,pod,interface)((rate('+selector+'[60s])) and (time()-timestamp('+selector+')<5)))')
         result['net_rx_pkts']=network('container_network_receive_packets_total')
         result['net_tx_pkts']=network('container_network_transmit_packets_total')
         result['net_drop_pkts']='('+network('container_network_receive_packets_dropped_total')+') + ('+network('container_network_transmit_packets_dropped_total')+')'
@@ -147,23 +149,37 @@ class Telemetry:
                 t=int(t)/1e9
                 if not start<=t<end:raise FeatureUnavailable('LOG_TIME_MISMATCH')
                 # Frozen training logs require structured error/level; unstructured is unknown.
-                try:entry=json.loads(line)
-                except ValueError:raise FeatureUnavailable('LOG_SEVERITY_UNAVAILABLE') from None
-                if not isinstance(entry,dict) or not any(k in entry for k in ('level','severity','severity_text','error')):
-                    raise FeatureUnavailable('LOG_SEVERITY_UNAVAILABLE')
-                level=str(entry.get('level',entry.get('severity',entry.get('severity_text','')))).strip().lower()
-                err=level in ('error','err','warn','warning','fatal','critical','severe') or entry.get('error') not in (None,'',False)
-                rows.append({'t':t,'service':svc,'err':int(err)})
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    entry = None
+                level = None
+                if isinstance(entry, dict):
+                    level = entry.get('level') or entry.get('severity') or entry.get('severity_text')
+                level = str(level or labels.get('detected_level', '')).strip().lower()
+                if isinstance(entry, dict) and entry.get('error') not in (None, '', False):
+                    err = 1
+                elif level in ('error','err','warn','warning','fatal','critical','severe'):
+                    err = 1
+                elif level in ('info','information','debug','trace','notice'):
+                    err = 0
+                else:
+                    err = None
+                rows.append({'t':t,'service':svc,'err':err})
         if len(rows)>=5000:raise FeatureUnavailable('LOG_QUERY_LIMIT')
         return rows
 
-    def spans(self,get,namespace,start,end):
+    def spans(self,get,namespace,start,end,http_entry_service=None):
+        scope = 'resource.service.namespace = "' + namespace + '"'
+        if http_entry_service is not None:
+            scope += ' && resource.service.name = "' + http_entry_service + '" && kind = server'
+            scope += ' && (span.http.method != nil || span.http.request.method != nil)'
         ids=set();queries=0
         def search(lo,hi):
             nonlocal queries
             queries+=1
             if queries>16:raise FeatureUnavailable('TRACE_QUERY_LIMIT')
-            root=get('tempo','/api/search',{'q':'{ resource.service.namespace = "'+namespace+'" }','start':int(lo),'end':int(hi),'limit':200})
+            root=get('tempo','/api/search',{'q':'{ '+scope+' }','start':int(lo),'end':int(hi),'limit':200})
             metrics=root.get('metrics',{});found=root.get('traces',[])
             complete=('completedJobs' in metrics and 'totalJobs' in metrics and metrics['completedJobs']==metrics['totalJobs'] and root.get('status') not in ('PARTIAL',1,'1'))
             if not complete or len(found)>=200:

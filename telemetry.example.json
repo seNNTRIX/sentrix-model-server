@@ -1,6 +1,7 @@
 {
   "1": {
     "namespace": "sentrix",
+    "httpEntryService": "frontend",
     "prometheus": "http://127.0.0.1:9090",
     "tempo": "http://127.0.0.1:3200",
     "loki": "http://127.0.0.1:3100",

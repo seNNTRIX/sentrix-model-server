@@ -70,20 +70,34 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(calls.count('/api/search'),3)
         self.assertEqual(calls.count('/api/v2/traces/'+'a'.zfill(32)),1)
 
+    def test_http_entry_limits_search_but_default_keeps_namespace_scope(self):
+        queries = []
+        def get(provider,path,params):
+            queries.append(params['q'])
+            return {'metrics':{'totalJobs':1,'completedJobs':1},'traces':[]}
+        adapter = Telemetry(self.config, models)
+        adapter.spans(get, 'sentrix', 1000, 1030, 'frontend')
+        adapter.spans(get, 'sentrix', 1000, 1030)
+        self.assertIn('resource.service.name = "frontend" && kind = server', queries[0])
+        self.assertIn('span.http.request.method', queries[0])
+        self.assertEqual(queries[1], '{ resource.service.namespace = "sentrix" }')
+
     def test_unknown_environment_does_not_query(self):
         request=self.request.model_copy(update={'environmentId':2})
         with self.assertRaisesRegex(FeatureUnavailable,'ENVIRONMENT_NOT_CONFIGURED'):
             Telemetry(self.config,models,httpx.MockTransport(self.handler)).prepare(request)
         self.assertEqual(self.responses,[])
     def test_unapproved_baseline_and_unsafe_endpoint_rejected(self):
-        for change in ({'baselineApproved':False},{'prometheus':'http://user:password@prom'},{'baselineEnd':'1970-01-01T00:17:40Z'}):
+        for change in ({'baselineApproved':False},{'baselineApproved':'false'},{'prometheus':'http://user:password@prom'},{'baselineEnd':'1970-01-01T00:17:40Z'}):
             self.config.write_text(json.dumps({'1':self.item|change}))
             with self.assertRaises(ValueError):Telemetry(self.config,models)
     def test_log_cap_unstructured_and_scope_are_not_silently_accepted(self):
         source=Telemetry(self.config,models)
         def response(line,labels=None,n=1):
             return lambda *args:{'status':'success','data':{'resultType':'streams','result':[{'stream':labels or {'k8s_namespace_name':'sentrix','k8s_deployment_name':'frontend'},'values':[['1000000000000',line]]*n}]}}
-        with self.assertRaisesRegex(FeatureUnavailable,'LOG_SEVERITY_UNAVAILABLE'):source.logs(response('plain text'),'sentrix',1000,1030)
+        self.assertIsNone(source.logs(response('plain text'),'sentrix',1000,1030)[0]['err'])
+        labels = {'k8s_namespace_name':'sentrix','k8s_deployment_name':'frontend','detected_level':'warn'}
+        self.assertEqual(source.logs(response('plain text', labels),'sentrix',1000,1030)[0]['err'], 1)
         with self.assertRaisesRegex(FeatureUnavailable,'LOG_SCOPE_MISMATCH'):source.logs(response('{}',{'k8s_namespace_name':'other'}),'sentrix',1000,1030)
         with self.assertRaisesRegex(FeatureUnavailable,'LOG_QUERY_LIMIT'):source.logs(response('{"level":"info"}',n=5000),'sentrix',1000,1030)
     def test_parent_join_uses_trace_local_ids_and_seconds(self):

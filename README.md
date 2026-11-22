@@ -110,9 +110,9 @@ export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
   CPU/limit·memory/limit와 수신·송신·drop 패킷 rate. Pod→ReplicaSet→Deployment 소유 관계로 서비스 식별.
 - 기준·대상 구간의 지표 품질을 먼저 검사한다. 표본 부족이 확인되면 Tempo와 Loki에 조회를 보내기 전에 분석을 보류한다.
 - Tempo:namespace TraceQL 검색 후 실제 trace상세를 조회해 부모를 trace내 ID로 연결한다.
-  부모가 없는 비root span·부분검색·검색 상한 도달은 판정 보류한다. duration을 초로 변환한다.
+  환경 설정에 선택 항목 `httpEntryService`를 지정하면 해당 서비스의 HTTP 서버 span이 있는 trace를 검색하고, 그 trace의 전체 서비스 호출을 읽는다. HTTP 상태 점검 요청도 포함된다. 생략하면 namespace 전체를 검색한다. 부모가 없는 비root span·부분검색·검색 상한 도달은 판정 보류한다. duration을 초로 변환한다.
 - Loki:baseline·현재 구간의 원본 로그를 조회하고 학습과 같은 level/error 규칙을 사용한다.
-  심각도를 알 수 없는 비정형 로그·5000건 상한 도달은 판정 보류한다.
+  구조화된 level 또는 Loki detected_level을 확인한다. 심각도를 모르는 줄도 발생 건수에 포함하고 해당 서비스·창의 오류율은 결측으로 전달한다. 5000건 상한 도달은 판정 보류한다.
 - HTTP redirect 금지, 응답4MiB/요청8초, 분석 조회 budget45초, trace검색당200개·전체500개trace·상세당5000span·분석당50000span,
   동시상세조회4개. 검색 상한 또는 부분검색이면 최소15초 구간까지 분할 조회하며 검색 요청은 최대16회다. 최대45초 부근에 이미 진행 중인 조회는8초 이내 추가 대기할 수 있다.
   Java timeout을60초로 설정한다. 상한 도달 시 부분 데이터를 정상 특징으로 사용하지 않는다.
