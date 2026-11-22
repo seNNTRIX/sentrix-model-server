@@ -1,8 +1,9 @@
 """Bounded, analysis-only store queries; display APIs are deliberately not reused."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import base64
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -45,19 +46,33 @@ class Telemetry:
             def get(provider,path,params):
                 if time.monotonic()>deadline:
                     raise FeatureUnavailable('TELEMETRY_BUDGET_EXCEEDED')
+                operation = 'trace_detail' if path.startswith('/api/v2/traces/') else path
+
+                def upstream_error(category, status=None):
+                    logging.getLogger(__name__).warning(
+                        'Telemetry query failed provider=%s operation=%s category=%s status=%s job=%s',
+                        provider, operation, category, status, request.jobId
+                    )
+                    return FeatureUnavailable('TELEMETRY_UPSTREAM_ERROR')
+
                 try:
                     with client.stream('GET',item[provider].rstrip('/')+path,params=params) as response:
                         if response.status_code!=200:
-                            raise FeatureUnavailable('TELEMETRY_UPSTREAM_ERROR')
+                            raise upstream_error('http_status', response.status_code)
                         chunks=[];size=0
                         for chunk in response.iter_bytes():
                             size+=len(chunk)
-                            if size>4*1024*1024 or time.monotonic()>deadline:
+                            if time.monotonic()>deadline:
+                                raise FeatureUnavailable('TELEMETRY_BUDGET_EXCEEDED')
+                            if size>4*1024*1024:
                                 raise FeatureUnavailable('TELEMETRY_QUERY_LIMIT')
                             chunks.append(chunk)
+                except httpx.HTTPError as error:
+                    raise upstream_error(type(error).__name__) from None
+                try:
                     return json.loads(b''.join(chunks))
-                except (httpx.HTTPError,ValueError):
-                    raise FeatureUnavailable('TELEMETRY_UPSTREAM_ERROR') from None
+                except ValueError:
+                    raise upstream_error('invalid_json') from None
             metrics=[];spans=[];logs=[]
             for lo,hi in ((a,b),(start,end)):
                 metrics.extend(self.metrics(get,item['namespace'],lo,hi))
@@ -189,9 +204,14 @@ class Telemetry:
             return rows
         rows=[]
         with ThreadPoolExecutor(max_workers=4) as pool:
-            for batch in pool.map(read,sorted(ids)):
-                rows.extend(batch)
-                if len(rows)>50000:raise FeatureUnavailable('TRACE_DETAIL_LIMIT')
+            pending = [pool.submit(read, trace_id) for trace_id in sorted(ids)]
+            try:
+                for result in as_completed(pending):
+                    rows.extend(result.result())
+                    if len(rows)>50000:raise FeatureUnavailable('TRACE_DETAIL_LIMIT')
+            finally:
+                for result in pending:
+                    result.cancel()
         return rows
 
 

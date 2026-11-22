@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import httpx
 from sentrix_features import FeatureUnavailable
 from sentrix_features.frozen.schema import CANDIDATES
@@ -91,6 +92,33 @@ class QueryTests(unittest.TestCase):
             transport=httpx.MockTransport(lambda r:httpx.Response(status,headers={'Location':'http://other'}))
             with self.assertRaisesRegex(FeatureUnavailable,'TELEMETRY_UPSTREAM_ERROR'):
                 Telemetry(self.config,models,transport).prepare(self.request)
+    def test_payload_size_and_deadline_keep_distinct_abstention_reasons(self):
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b'x' * (4*1024*1024+1)))
+        with self.assertRaisesRegex(FeatureUnavailable, '^TELEMETRY_QUERY_LIMIT$'):
+            Telemetry(self.config, models, transport).prepare(self.request)
+
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 1, 46]))
+        with patch('telemetry.time', clock), self.assertRaisesRegex(FeatureUnavailable, '^TELEMETRY_BUDGET_EXCEEDED$'):
+            Telemetry(self.config, models, transport).prepare(self.request)
+
+    def test_timeout_identifies_store_without_logging_target_or_response(self):
+        def handle(request):
+            if request.url.host == 'tempo':
+                raise httpx.ReadTimeout('redacted-request-value')
+            return self.handler(request)
+        with self.assertLogs('telemetry', level='WARNING') as log:
+            with self.assertRaisesRegex(FeatureUnavailable, '^TELEMETRY_UPSTREAM_ERROR$'):
+                Telemetry(self.config, models, httpx.MockTransport(handle)).prepare(self.request)
+        self.assertIn('provider=tempo operation=/api/search category=ReadTimeout', log.output[0])
+        self.assertNotIn('redacted-request-value', log.output[0])
+
+    def test_invalid_json_reports_decode_stage(self):
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b'invalid'))
+        with self.assertLogs('telemetry', level='WARNING') as log:
+            with self.assertRaisesRegex(FeatureUnavailable, '^TELEMETRY_UPSTREAM_ERROR$'):
+                Telemetry(self.config, models, transport).prepare(self.request)
+        self.assertIn('provider=prometheus operation=/api/v1/query_range category=invalid_json', log.output[0])
+
     def test_wire_ids(self):
         self.assertEqual(wire_id('ERERERERERE='),'1'*16)
         self.assertEqual(wire_id('0'*16),'')

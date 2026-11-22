@@ -115,6 +115,8 @@ export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
 - HTTP redirect 금지, 응답4MiB/요청8초, 분석 조회 budget45초, trace검색당200개·전체500개trace·상세당5000span·분석당50000span,
   동시상세조회4개. 검색 상한 또는 부분검색이면 최소15초 구간까지 분할 조회하며 검색 요청은 최대16회다. 최대45초 부근에 이미 진행 중인 조회는8초 이내 추가 대기할 수 있다.
   Java timeout을60초로 설정한다. 상한 도달 시 부분 데이터를 정상 특징으로 사용하지 않는다.
+- 조회 실패 시 서버 로그에서 분석 작업 ID(job)로 저장소(provider), 요청 종류(operation), HTTP 상태 또는 전송 오류 종류를 확인할 수 있다. 검색식·주소·trace ID·원문 응답은 기록하지 않는다.
+  HTTP 실패 시 기존 API 사유는 `TELEMETRY_UPSTREAM_ERROR`다. 4MiB 초과는 `TELEMETRY_QUERY_LIMIT`, 전체 시간 초과를 확인한 경우는 `TELEMETRY_BUDGET_EXCEEDED`로 구분한다. 트레이스 상세 요청 하나가 실패하면 아직 시작하지 않은 상세 조회를 취소한다.
 - 원본 저장소 쿼리 성공은 전체 계측 완전성의 보장이 아니다. 비계측 서비스·로그 누락 등은 결측으로 남는다.
 - 온라인 준비가 성공하면 실제 모델 점수를 계산한다. 경보 기준값·2개 연속 구간 상태 관리가 남아
   decision은 여전히 ABSTAIN/CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED다.
