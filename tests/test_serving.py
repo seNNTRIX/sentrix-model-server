@@ -86,6 +86,22 @@ class ServingTests(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
 
+    def test_online_quality_failure_is_persistable_abstention(self):
+        from unittest.mock import patch
+        from sentrix_features import FeatureUnavailable
+        with tempfile.TemporaryDirectory() as folder:
+            config=Path(folder)/'config.json'
+            config.write_text(json.dumps({'1':dict(namespace='sentrix',prometheus='http://prom',tempo='http://tempo',loki='http://loki',baselineStart='2025-01-01T00:00:00Z',baselineEnd='2025-01-01T00:05:00Z',baselineApproved=True)}))
+            with patch.dict('os.environ',{'SENTRIX_TELEMETRY_CONFIG':str(config)}):
+                with TestClient(create_app(MODEL_DIR)) as client:
+                    self.assertEqual(client.get('/health').json()['onlineFeatureStatus'],'QUERY_CONFIGURED')
+                    with patch('telemetry.Telemetry.prepare',side_effect=FeatureUnavailable('TRACE_SEARCH_INCOMPLETE')):
+                        response=client.post('/v1/analyses',json=self.request())
+                    self.assertEqual(response.status_code,200)
+                    self.assertEqual(response.json()['decision'],'ABSTAIN')
+                    self.assertEqual(response.json()['abstainReason'],'TRACE_SEARCH_INCOMPLETE')
+                    self.assertIsNone(response.json()['score'])
+
     def test_modified_artifact_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             manifest=json.loads((MODEL_DIR/'frozen.json').read_text())

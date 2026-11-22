@@ -93,13 +93,18 @@ def create_app(model_dir=None, feature_dir=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.models = FrozenModels(model_dir or os.environ.get('SENTRIX_MODEL_DIR', '../sentrix-ml/experiments/20261028-re2ob-v2-freeze'))
+        app.state.telemetry = None
+        config = os.environ.get('SENTRIX_TELEMETRY_CONFIG')
+        if config:
+            from telemetry import Telemetry
+            app.state.telemetry = Telemetry(config, app.state.models)
         yield
     app = FastAPI(title='SentriX frozen model server', lifespan=lifespan)
 
     @app.get('/health')
     def health():
         return {'status':'UP','modelStatus':'READY','modelVersion':MODEL_VERSION,'featureSchemaVersion':FEATURE_VERSION,
-                'onlineFeatureStatus':'FILE_INPUT_ONLY','automaticDetection':'NOT_CONFIGURED'}
+                'onlineFeatureStatus':'QUERY_CONFIGURED' if app.state.telemetry else 'FILE_INPUT_ONLY','automaticDetection':'NOT_CONFIGURED'}
 
     @app.get('/v1/schema')
     def schema():
@@ -119,6 +124,16 @@ def create_app(model_dir=None, feature_dir=None):
         result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason='FEATURE_INPUT_UNAVAILABLE')
         root=feature_dir or os.environ.get('SENTRIX_FEATURE_DIR')
         if not root:
+            if app.state.telemetry:
+                from sentrix_features import FeatureUnavailable
+                try:
+                    features=app.state.telemetry.prepare(request)
+                    output=app.state.models.score(FeatureInput.model_validate(features))
+                    result.update(score=output['detectionScore'],abstainReason=output['reason'])
+                except FeatureUnavailable as failure:
+                    result['abstainReason']=str(failure)
+                except (ValueError,KeyError,TypeError,AttributeError,IndexError,OverflowError,HTTPException):
+                    result['abstainReason']='INVALID_TELEMETRY_RESPONSE'
             return result
         # File names are derived solely from validated numeric IDs and UTC times.
         path=Path(root)/str(request.environmentId)/(str(int(request.windowEnd.timestamp()))+'.json')

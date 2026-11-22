@@ -1,0 +1,86 @@
+from datetime import datetime,timezone
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+import httpx
+from sentrix_features import FeatureUnavailable
+from sentrix_features.frozen.schema import CANDIDATES
+from app import Request
+from telemetry import Telemetry,wire_id
+
+ROOT=Path(__file__).resolve().parents[2]
+manifest=json.loads((ROOT/'sentrix-ml/experiments/20261028-re2ob-v2-freeze/frozen.json').read_text())
+models=SimpleNamespace(rank_features=manifest['ranking']['features'],det_features=manifest['detection']['features'])
+
+class QueryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.config=Path(self.temp.name)/'config.json'
+        self.item=dict(namespace='sentrix',prometheus='http://prom',tempo='http://tempo',loki='http://loki',baselineStart='1970-01-01T00:16:40Z',baselineEnd='1970-01-01T00:21:40Z',baselineApproved=True)
+        self.config.write_text(json.dumps({'1':self.item}))
+        self.request=Request(contractVersion='sentrix-analysis-v1-draft',jobId='00000000-0000-0000-0000-000000000001',environmentId=1,namespace='sentrix',windowStart='1970-01-01T00:21:40Z',windowEnd='1970-01-01T00:22:10Z',featureSchemaVersion='re2ob-v0-rel18-all58',modelVersion='re2ob-v2-freeze')
+        self.partial=False
+        self.responses=[]
+    def tearDown(self):self.temp.cleanup()
+    def handler(self,r):
+        self.responses.append(r)
+        p=dict(r.url.params)
+        if r.url.host=='prom':
+            start,end=int(p['start']),int(p['end'])
+            result=[{'metric':{'deployment':s},'values':[[t,'1'] for t in range(start,end+1,5)]} for s in CANDIDATES]
+            return httpx.Response(200,json={'status':'success','data':{'resultType':'matrix','result':result}})
+        if r.url.host=='loki':
+            return httpx.Response(200,json={'status':'success','data':{'resultType':'streams','result':[]}})
+        return httpx.Response(200,json={'metrics':{'totalJobs':2,'completedJobs':1 if self.partial else 2},'traces':[]})
+    def test_full_queries_use_frozen_features_and_cannot_leak_names(self):
+        result=Telemetry(self.config,models,httpx.MockTransport(self.handler)).prepare(self.request)
+        self.assertEqual(len(result['nodes']),11)
+        self.assertEqual(set(result['detection']),set(models.det_features))
+        prom=[r for r in self.responses if r.url.host=='prom']
+        self.assertEqual(len(prom),12)
+        self.assertTrue(all('namespace="sentrix"' in r.url.params['query'] for r in prom))
+        self.assertTrue(all(r.url.params['step']=='5' for r in prom))
+    def test_partial_search_is_not_successful_features(self):
+        self.partial=True
+        with self.assertRaisesRegex(FeatureUnavailable,'TRACE_SEARCH_INCOMPLETE'):
+            Telemetry(self.config,models,httpx.MockTransport(self.handler)).prepare(self.request)
+    def test_unknown_environment_does_not_query(self):
+        request=self.request.model_copy(update={'environmentId':2})
+        with self.assertRaisesRegex(FeatureUnavailable,'ENVIRONMENT_NOT_CONFIGURED'):
+            Telemetry(self.config,models,httpx.MockTransport(self.handler)).prepare(request)
+        self.assertEqual(self.responses,[])
+    def test_unapproved_baseline_and_unsafe_endpoint_rejected(self):
+        for change in ({'baselineApproved':False},{'prometheus':'http://user:password@prom'},{'baselineEnd':'1970-01-01T00:17:40Z'}):
+            self.config.write_text(json.dumps({'1':self.item|change}))
+            with self.assertRaises(ValueError):Telemetry(self.config,models)
+    def test_log_cap_unstructured_and_scope_are_not_silently_accepted(self):
+        source=Telemetry(self.config,models)
+        def response(line,labels=None,n=1):
+            return lambda *args:{'status':'success','data':{'resultType':'streams','result':[{'stream':labels or {'k8s_namespace_name':'sentrix','k8s_deployment_name':'frontend'},'values':[['1000000000000',line]]*n}]}}
+        with self.assertRaisesRegex(FeatureUnavailable,'LOG_SEVERITY_UNAVAILABLE'):source.logs(response('plain text'),'sentrix',1000,1030)
+        with self.assertRaisesRegex(FeatureUnavailable,'LOG_SCOPE_MISMATCH'):source.logs(response('{}',{'k8s_namespace_name':'other'}),'sentrix',1000,1030)
+        with self.assertRaisesRegex(FeatureUnavailable,'LOG_QUERY_LIMIT'):source.logs(response('{"level":"info"}',n=5000),'sentrix',1000,1030)
+    def test_parent_join_uses_trace_local_ids_and_seconds(self):
+        def get(provider,path,params):
+            if path=='/api/search':return {'metrics':{'totalJobs':1,'completedJobs':1},'traces':[{'traceID':'a'*32}]}
+            raw=[]
+            for svc,spanid,parent in [('frontend','1'*16,''),('checkoutservice','2'*16,'1'*16)]:
+                raw.append({'resource':{'attributes':[{'key':'service.namespace','value':{'stringValue':'sentrix'}},{'key':'service.name','value':{'stringValue':svc}}]},'scopeSpans':[{'spans':[{'traceId':'a'*32,'spanId':spanid,'parentSpanId':parent,'startTimeUnixNano':'1000000000000','endTimeUnixNano':'1000100000000','status':{'code':2}}]}]})
+            return {'status':'COMPLETE','trace':{'resourceSpans':raw}}
+        rows=Telemetry(self.config,models).spans(get,'sentrix',1000,1030)
+        self.assertEqual(rows[1]['parent_service'],'frontend')
+        self.assertAlmostEqual(rows[1]['parent_dur_s'],.1)
+        self.assertEqual(rows[1]['err'],1)
+    def test_http_error_and_redirect_are_not_followed(self):
+        for status in (302,500):
+            transport=httpx.MockTransport(lambda r:httpx.Response(status,headers={'Location':'http://other'}))
+            with self.assertRaisesRegex(FeatureUnavailable,'TELEMETRY_UPSTREAM_ERROR'):
+                Telemetry(self.config,models,transport).prepare(self.request)
+    def test_wire_ids(self):
+        self.assertEqual(wire_id('ERERERERERE='),'1'*16)
+        self.assertEqual(wire_id('0'*16),'')
+        with self.assertRaises(FeatureUnavailable):wire_id('../path')
+
+if __name__=='__main__':unittest.main()

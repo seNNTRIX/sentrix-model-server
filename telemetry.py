@@ -1,0 +1,189 @@
+"""Bounded, analysis-only store queries; display APIs are deliberately not reused."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import base64
+import json
+import math
+from pathlib import Path
+import re
+import time
+from urllib.parse import urlsplit
+
+import httpx
+import pandas as pd
+from sentrix_features import compute_window, FeatureUnavailable
+from sentrix_features.frozen.schema import CANDIDATES
+
+class Telemetry:
+    def __init__(self, config_path, models, transport=None):
+        self.config=json.loads(Path(config_path).read_text())
+        self.models=models
+        self.transport=transport
+        if not isinstance(self.config,dict):
+            raise ValueError('Invalid telemetry configuration')
+        for key,item in self.config.items():
+            if not key.isdigit() or not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',item['namespace']):
+                raise ValueError('Invalid telemetry environment')
+            for name in ('prometheus','tempo','loki'):
+                u=urlsplit(item[name])
+                if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment or '..' in u.path:
+                    raise ValueError('Invalid telemetry endpoint')
+            a,b=(datetime.fromisoformat(item[n].replace('Z','+00:00')) for n in ('baselineStart','baselineEnd'))
+            if a.utcoffset() is None or b.utcoffset() is None or not 300<=(b-a).total_seconds()<=600 or not item.get('baselineApproved',False):
+                raise ValueError('A 5–10 minute operator-approved healthy baseline is required')
+
+    def prepare(self,request):
+        item=self.config.get(str(request.environmentId))
+        if not item or item['namespace']!=request.namespace:
+            raise FeatureUnavailable('TELEMETRY_ENVIRONMENT_NOT_CONFIGURED')
+        a,b=(datetime.fromisoformat(item[n].replace('Z','+00:00')).timestamp() for n in ('baselineStart','baselineEnd'))
+        start,end=request.windowStart.timestamp(),request.windowEnd.timestamp()
+        if b>start:
+            raise FeatureUnavailable('BASELINE_OVERLAPS_ANALYSIS')
+        deadline=time.monotonic()+45
+        with httpx.Client(timeout=8,follow_redirects=False,transport=self.transport) as client:
+            def get(provider,path,params):
+                if time.monotonic()>deadline:
+                    raise FeatureUnavailable('TELEMETRY_BUDGET_EXCEEDED')
+                try:
+                    with client.stream('GET',item[provider].rstrip('/')+path,params=params) as response:
+                        if response.status_code!=200:
+                            raise FeatureUnavailable('TELEMETRY_UPSTREAM_ERROR')
+                        chunks=[];size=0
+                        for chunk in response.iter_bytes():
+                            size+=len(chunk)
+                            if size>4*1024*1024 or time.monotonic()>deadline:
+                                raise FeatureUnavailable('TELEMETRY_QUERY_LIMIT')
+                            chunks.append(chunk)
+                    return json.loads(b''.join(chunks))
+                except (httpx.HTTPError,ValueError):
+                    raise FeatureUnavailable('TELEMETRY_UPSTREAM_ERROR') from None
+            metrics=[];spans=[];logs=[]
+            for lo,hi in ((a,b),(start,end)):
+                metrics.extend(self.metrics(get,item['namespace'],lo,hi))
+                spans.extend(self.spans(get,item['namespace'],lo,hi))
+                logs.extend(self.logs(get,item['namespace'],lo,hi))
+        return compute_window(pd.DataFrame(metrics,columns=['t','service','signal','value']),
+                pd.DataFrame(spans,columns=['t','dur_s','service','parent_service','parent_dur_s','err','parent_err']),
+                pd.DataFrame(logs,columns=['t','service','err']),start,end,a,b,
+                self.models.rank_features,self.models.det_features)
+
+    @staticmethod
+    def expressions(ns):
+        labels='namespace="'+ns+'"'
+        owners='max by(namespace,pod,replicaset)(label_replace(kube_pod_owner{'+labels+',owner_kind="ReplicaSet",owner_is_controller="true"},"replicaset","$1","owner_name","(.+)"))'
+        deployments='max by(namespace,replicaset,deployment)(label_replace(kube_replicaset_owner{'+labels+',owner_kind="Deployment",owner_is_controller="true",owner_name=~"'+'|'.join(CANDIDATES)+'"},"deployment","$1","owner_name","(.+)"))'
+        join='('+owners+' * on(namespace,replicaset) group_left(deployment) '+deployments+')'
+        def deploy(expr):
+            return 'sum by(deployment)(('+expr+') * on(namespace,pod) group_left(deployment) '+join+')'
+        def metric(name,rate=False):
+            selector=name+'{'+labels+',pod!="",container!="",container!="POD"}'
+            value='rate('+selector+'[60s])' if rate else selector
+            return 'sum by(namespace,pod)(max by(namespace,pod,container)(('+value+') and (time()-timestamp('+selector+')<=5)))'
+        cpu=deploy(metric('container_cpu_usage_seconds_total',True))
+        memory=deploy(metric('container_memory_working_set_bytes'))
+        limits={r:deploy('sum by(namespace,pod)(max by(namespace,pod,container)(kube_pod_container_resource_limits{'+labels+',resource="'+r+'"}))') for r in ('cpu','memory')}
+        result={'cpu_cores':cpu,'cpu_limit_ratio':'('+cpu+') / ('+limits['cpu']+'>0)','mem_limit_ratio':'('+memory+') / ('+limits['memory']+'>0)'}
+        def network(name):
+            selector=name+'{'+labels+',pod!="",interface!="lo"}'
+            return deploy('sum by(namespace,pod)(max by(namespace,pod,interface)((rate('+selector+'[60s])) and (time()-timestamp('+selector+')<=5)))')
+        result['net_rx_pkts']=network('container_network_receive_packets_total')
+        result['net_tx_pkts']=network('container_network_transmit_packets_total')
+        result['net_drop_pkts']='('+network('container_network_receive_packets_dropped_total')+') + ('+network('container_network_transmit_packets_dropped_total')+')'
+        return result
+
+    def metrics(self,get,namespace,start,end):
+        rows=[]
+        for signal,expression in self.expressions(namespace).items():
+            root=get('prometheus','/api/v1/query_range',{'query':expression,'start':int(start),'end':int(end)-5,'step':5})
+            if root.get('status')!='success' or root.get('warnings') or root.get('infos') or root.get('data',{}).get('resultType')!='matrix':
+                raise FeatureUnavailable('METRIC_QUERY_INCOMPLETE')
+            for series in root['data']['result']:
+                service=series['metric'].get('deployment')
+                if service not in CANDIDATES:
+                    raise FeatureUnavailable('METRIC_SCOPE_MISMATCH')
+                for t,v in series['values']:
+                    t=float(t);v=float(v)
+                    if not start<=t<end or t%5:
+                        raise FeatureUnavailable('METRIC_TIME_MISMATCH')
+                    if math.isfinite(v):rows.append({'t':t,'service':service,'signal':signal,'value':v})
+                    if len(rows)>10000:raise FeatureUnavailable('METRIC_QUERY_LIMIT')
+        return rows
+
+    def logs(self,get,namespace,start,end):
+        root=get('loki','/loki/api/v1/query_range',{'query':'{k8s_namespace_name="'+namespace+'",k8s_deployment_name=~"'+'|'.join(CANDIDATES)+'"}',
+                'start':int(start*1e9),'end':int(end*1e9)-1,'direction':'forward','limit':5000})
+        if root.get('status')!='success' or root.get('warnings') or root.get('data',{}).get('resultType')!='streams':
+            raise FeatureUnavailable('LOG_QUERY_INCOMPLETE')
+        rows=[]
+        for stream in root['data']['result']:
+            labels=stream['stream'];svc=labels.get('k8s_deployment_name')
+            if labels.get('k8s_namespace_name')!=namespace or svc not in CANDIDATES:
+                raise FeatureUnavailable('LOG_SCOPE_MISMATCH')
+            for t,line in stream['values']:
+                t=int(t)/1e9
+                if not start<=t<end:raise FeatureUnavailable('LOG_TIME_MISMATCH')
+                # Frozen training logs require structured error/level; unstructured is unknown.
+                try:entry=json.loads(line)
+                except ValueError:raise FeatureUnavailable('LOG_SEVERITY_UNAVAILABLE') from None
+                if not isinstance(entry,dict) or not any(k in entry for k in ('level','severity','severity_text','error')):
+                    raise FeatureUnavailable('LOG_SEVERITY_UNAVAILABLE')
+                level=str(entry.get('level',entry.get('severity',entry.get('severity_text','')))).strip().lower()
+                err=level in ('error','err','warn','warning','fatal','critical','severe') or entry.get('error') not in (None,'',False)
+                rows.append({'t':t,'service':svc,'err':int(err)})
+        if len(rows)>=5000:raise FeatureUnavailable('LOG_QUERY_LIMIT')
+        return rows
+
+    def spans(self,get,namespace,start,end):
+        root=get('tempo','/api/search',{'q':'{ resource.service.namespace = "'+namespace+'" }','start':int(start),'end':int(end),'limit':200})
+        metrics=root.get('metrics',{})
+        if 'completedJobs' not in metrics or 'totalJobs' not in metrics or metrics['completedJobs']!=metrics['totalJobs'] or root.get('status') in ('PARTIAL',1,'1'):
+            raise FeatureUnavailable('TRACE_SEARCH_INCOMPLETE')
+        found=root.get('traces',[])
+        if len(found)>=200:raise FeatureUnavailable('TRACE_QUERY_LIMIT')
+        ids=[r['traceID'] for r in found]
+        if len(ids)!=len(set(ids)) or any(not re.fullmatch('[0-9a-fA-F]{32}',i) for i in ids):
+            raise FeatureUnavailable('INVALID_TRACE_ID')
+        def read(trace_id):
+            data=get('tempo','/api/v2/traces/'+trace_id,{})
+            if str(data.get('status','COMPLETE')) not in ('COMPLETE','0'):
+                raise FeatureUnavailable('TRACE_DETAIL_INCOMPLETE')
+            raw=[]
+            for batch in data['trace'].get('resourceSpans',data['trace'].get('batches',[])):
+                attrs={a['key']:a['value'].get('stringValue') for a in batch['resource']['attributes']}
+                if attrs.get('service.namespace')!=namespace:raise FeatureUnavailable('TRACE_SCOPE_MISMATCH')
+                svc=attrs.get('service.name')
+                for scope in batch.get('scopeSpans',batch.get('instrumentationLibrarySpans',[])):
+                    for span in scope['spans']:
+                        begin=int(span['startTimeUnixNano'])/1e9;finish=int(span['endTimeUnixNano'])/1e9
+                        if finish<begin:raise FeatureUnavailable('INVALID_SPAN_TIME')
+                        if wire_id(span['traceId'],16)!=trace_id.lower() or not wire_id(span['spanId']):raise FeatureUnavailable('TRACE_ID_MISMATCH')
+                        raw.append({'id':wire_id(span['spanId']),'parent':wire_id(span.get('parentSpanId','')),'t':begin,'dur_s':finish-begin,'service':svc,
+                            'err':int(str(span.get('status',{}).get('code',0)) in ('2','STATUS_CODE_ERROR'))})
+            if len(raw)>5000:raise FeatureUnavailable('TRACE_DETAIL_LIMIT')
+            byid={s['id']:s for s in raw}
+            if len(byid)!=len(raw):raise FeatureUnavailable('DUPLICATE_SPAN')
+            for span in raw:
+                seen=set();cursor=span['id']
+                while cursor in byid:
+                    if cursor in seen:raise FeatureUnavailable('TRACE_PARENT_CYCLE')
+                    seen.add(cursor);cursor=byid[cursor]['parent']
+            rows=[]
+            for s in raw:
+                if s['service'] not in CANDIDATES or not start<=s['t']<end:continue
+                parent=byid.get(s['parent'])
+                # An absent non-root parent would invent an incoming node call count.
+                if s['parent'] and parent is None:raise FeatureUnavailable('TRACE_PARENT_UNAVAILABLE')
+                rows.append({k:s[k] for k in ('t','dur_s','service','err')} | {'parent_service':parent['service'] if parent else None,'parent_dur_s':parent['dur_s'] if parent else None,'parent_err':parent['err'] if parent else None})
+            return rows
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return [row for rows in pool.map(read,ids) for row in rows]
+
+
+def wire_id(value,byte_length=8):
+    if not value:return ''
+    try:
+        result=value.lower() if re.fullmatch('[0-9a-fA-F]{'+str(byte_length*2)+'}',value) else base64.b64decode(value,validate=True).hex()
+        if len(result)!=byte_length*2:raise ValueError()
+        return '' if result=='0'*(byte_length*2) else result
+    except ValueError:raise FeatureUnavailable('INVALID_SPAN_ID') from None
