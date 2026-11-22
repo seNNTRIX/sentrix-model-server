@@ -135,15 +135,26 @@ class Telemetry:
         return rows
 
     def spans(self,get,namespace,start,end):
-        root=get('tempo','/api/search',{'q':'{ resource.service.namespace = "'+namespace+'" }','start':int(start),'end':int(end),'limit':200})
-        metrics=root.get('metrics',{})
-        if 'completedJobs' not in metrics or 'totalJobs' not in metrics or metrics['completedJobs']!=metrics['totalJobs'] or root.get('status') in ('PARTIAL',1,'1'):
-            raise FeatureUnavailable('TRACE_SEARCH_INCOMPLETE')
-        found=root.get('traces',[])
-        if len(found)>=200:raise FeatureUnavailable('TRACE_QUERY_LIMIT')
-        ids=[r['traceID'] for r in found]
-        if len(ids)!=len(set(ids)) or any(not re.fullmatch('[0-9a-fA-F]{32}',i) for i in ids):
-            raise FeatureUnavailable('INVALID_TRACE_ID')
+        ids=set();queries=0
+        def search(lo,hi):
+            nonlocal queries
+            queries+=1
+            if queries>16:raise FeatureUnavailable('TRACE_QUERY_LIMIT')
+            root=get('tempo','/api/search',{'q':'{ resource.service.namespace = "'+namespace+'" }','start':int(lo),'end':int(hi),'limit':200})
+            metrics=root.get('metrics',{});found=root.get('traces',[])
+            complete=('completedJobs' in metrics and 'totalJobs' in metrics and metrics['completedJobs']==metrics['totalJobs'] and root.get('status') not in ('PARTIAL',1,'1'))
+            if not complete or len(found)>=200:
+                # Tempo can stop searching once its limit is met. Query smaller complete ranges.
+                if hi-lo<=15:raise FeatureUnavailable('TRACE_SEARCH_INCOMPLETE')
+                mid=(int(lo)+int(hi))//2
+                search(lo,mid);search(mid,hi)
+                return
+            for row in found:
+                trace_id=row['traceID']
+                if not re.fullmatch('[0-9a-fA-F]{32}',trace_id):raise FeatureUnavailable('INVALID_TRACE_ID')
+                ids.add(trace_id.lower())
+            if len(ids)>500:raise FeatureUnavailable('TRACE_QUERY_LIMIT')
+        search(start,end)
         def read(trace_id):
             data=get('tempo','/api/v2/traces/'+trace_id,{})
             if str(data.get('status','COMPLETE')) not in ('COMPLETE','0'):
@@ -176,8 +187,12 @@ class Telemetry:
                 if s['parent'] and parent is None:raise FeatureUnavailable('TRACE_PARENT_UNAVAILABLE')
                 rows.append({k:s[k] for k in ('t','dur_s','service','err')} | {'parent_service':parent['service'] if parent else None,'parent_dur_s':parent['dur_s'] if parent else None,'parent_err':parent['err'] if parent else None})
             return rows
+        rows=[]
         with ThreadPoolExecutor(max_workers=4) as pool:
-            return [row for rows in pool.map(read,ids) for row in rows]
+            for batch in pool.map(read,sorted(ids)):
+                rows.extend(batch)
+                if len(rows)>50000:raise FeatureUnavailable('TRACE_DETAIL_LIMIT')
+        return rows
 
 
 def wire_id(value,byte_length=8):
