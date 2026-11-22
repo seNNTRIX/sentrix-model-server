@@ -88,3 +88,36 @@ sklearn1.5.2·LightGBM4.5.0은 아티팩트와 일치하며 입력별 추론 결
 
 다음 작업은 정상 기준선 선정·온라인 원본조회·학습 feature 동등성·정상 구간 경보 기준값·연속 구간 상태 관리다.
 인증 없는 로컬 개발 서버이므로 loopback으로 실행한다.
+
+
+## 온라인 전용 조회 연결
+
+공통 특징 패키지 구현을 추가했다. `sentrix-features`를 형제 경로에 clone한 뒤 requirements를 설치한다.
+학습 특징 함수의 보존 사본으로 계산하며 ML 원본과 모든 특징값을 비교하는 테스트를 제공한다.
+기존 FILE 입력과 함께 지원하되, FEATURE_DIR를 설정하면 파일 입력이 우선한다.
+
+```sh
+export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
+.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+`telemetry.example.json`을 복사해 실제 환경·namespace·저장소 주소와 정상 기준 구간을 설정한다.
+기준 구간은 운영자가 확인한 과거5~10분이며 baselineApproved=true가 필요하다.
+예시 구간을 그대로 승인하면 안 된다. 분석 시각보다 뒤인 기준선은 거부한다.
+설정은 서버 운영자 파일에서만 읽고 API 요청으로 저장소 URL을 받지 않는다.
+
+- Prometheus 전용 query_range:5초 격자, 원본 최근5초 시각 조건,60초 counter rate,
+  CPU/limit·memory/limit와 수신·송신·drop 패킷 rate. Pod→ReplicaSet→Deployment 소유 관계로 서비스 식별.
+- Tempo:namespace TraceQL 검색 후 실제 trace상세를 조회해 부모를 trace내 ID로 연결한다.
+  부모가 없는 비root span·부분검색·검색 상한 도달은 판정 보류한다. duration을 초로 변환한다.
+- Loki:baseline·현재 구간의 원본 로그를 조회하고 학습과 같은 level/error 규칙을 사용한다.
+  심각도를 알 수 없는 비정형 로그·5000건 상한 도달은 판정 보류한다.
+- HTTP redirect 금지, 응답4MiB/요청8초, 분석 조회 budget45초, trace검색200개·상세5000span,
+  동시상세조회4개. 최대45초 부근에 이미 진행 중인 조회는8초 이내 추가 대기할 수 있다.
+  Java timeout을60초로 설정한다. 상한 도달 시 부분 데이터를 정상 특징으로 사용하지 않는다.
+- 원본 저장소 쿼리 성공은 전체 계측 완전성의 보장이 아니다. 비계측 서비스·로그 누락 등은 결측으로 남는다.
+- 온라인 준비가 성공하면 실제 모델 점수를 계산한다. 경보 기준값·2개 연속 구간 상태 관리가 남아
+  decision은 여전히 ABSTAIN/CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED다.
+- query 오류·부족한 표본·미확인 기준선은 구체적 사유의 ABSTAIN이다. Java는 이 응답을 저장한다.
+
+단위·계약 테스트는 실제 온라인 데이터의 RCA 정확도 평가를 대체하지 않는다.
