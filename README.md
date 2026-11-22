@@ -1,23 +1,90 @@
-# sentrix-model-server
+# SentriX 모델 서버
 
-SentriX 모델 서빙 (FastAPI).
+`sentrix-ml`에 고정된 실제 v2 Random Forest·LightGBM 아티팩트를 읽는 FastAPI 서버다.
+모델 파일은 복제하지 않고 운영자가 지정한 로컬 모델 디렉터리에서 읽는다.
+SHA-256, sklearn/LightGBM 버전, 모델과 manifest의 특징 순서를 검사하며 불일치하면 기동을 거부한다.
 
-> 프로젝트 기준 문서: `sentrix-collection` 저장소의 `sentrix-project-context.md`, 진행 상황: `docs/MILESTONES.md` (2026-10-20 Transfer 예정).
+## 실행
 
-`sentrix-ml`에서 학습한 모델을 불러와 진단 요청에 응답한다.
+Python 3.11을 사용한다. 먼저 `sentrix-ml`을 이 저장소의 형제 폴더에 clone한다.
+macOS에서는 LightGBM 실행에 `brew install libomp`가 필요하다.
 
-## 범위
+```sh
+python3.11 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+```
 
-- FastAPI 서버, 모델·feature 버전 확인 후 로드
-- 입력: window별 node/edge feature + mask + topology
-- 출력(개념): 탐지 상태·점수, 원인 후보 Top-k(서비스 또는 연결, fault type, 점수), 사용한 모델·feature 버전
+선택 설정 `SENTRIX_MODEL_DIR`은 `frozen.json`이 있는 폴더다.
+기본값은 `../sentrix-ml/experiments/20261028-re2ob-v2-freeze`다.
+신뢰하는 조직 모델만 로드한다. joblib은 실행 가능한 직렬화 파일이다.
+
+| API | 기능 |
+|---|---|
+| GET /health | 실제 모델 로드 상태·버전과 온라인 기능 범위 |
+| GET /v1/schema | 실제 모델에 필요한 순서 있는 ranking 18개·detection 58개 이름 |
+| POST /v1/score | 계산 완료한 특징값으로 실제 두 모델 추론. 점수와 서비스 후보 반환 |
+| POST /v1/analyses | Java 작업 계약 수신. 준비된 입력/경보 기준이 없으면 ABSTAIN |
+
+## 입력과 출력 범위
+
+모델 버전 `re2ob-v2-freeze`, 서빙 특징 식별자 `re2ob-v0-rel18-all58`.
+특징 식별자는 이 서버에서 부여했으며 학습 코드의 원래 FEATURE_VERSION은 v0이다.
+스키마 키는 `/v1/schema`가 제공하는 이름 집합과 정확히 일치해야 한다.
+서비스명은 결과를 연결하기 위한 메타데이터이며 모델 입력 열에 넣지 않는다.
+`/v1/score` 입력은 다음 구조다. 생략한 특징은 허용하지 않는다.
 
 ```json
 {
-  "detection": {"status": "ANOMALY", "score": 0.87},
-  "rca": {"top_k": [{"entity": "frontend -> productcatalogservice", "kind": "edge", "fault_type": "network_delay", "score": 0.84}]},
-  "versions": {"model": "...", "features": "..."}
+  "featureSchemaVersion": "re2ob-v0-rel18-all58",
+  "detection": {"실제 58개 특징명": 0.0},
+  "nodes": {"frontend": {"실제 18개 특징명": 0.0}}
 }
 ```
 
-위 schema는 개념 예시이며, 모델 구조가 확정된 뒤 정식 schema를 정한다.
+이는 형식 설명이며 실행 가능한 전체 입력 예제가 아니다. 특징값은 학습과 동일한
+`sentrix-ml/features/compute.py` 계산 결과를 사용해야 한다. 화면 RED API 값은 호환 입력이 아니다.
+Ranking의 명시적 null은 고정 모델의 `nan_fill=0.0`을 적용한다. detection의 null은 LightGBM 결측으로 전달한다.
+특징 전체가 null인 입력은 거부한다. 숫자는 유한해야 하며 서비스명·절대시각은 특징으로 사용하지 않는다.
+
+`/v1/score`는 실제 원인 서비스 점수와 탐지 점수를 반환하지만 `decision=UNDETERMINED`다.
+운영 탐지는 정상 구간 점수의 95번째 백분위와 2개 연속 조건을 사용하므로 임의 0.5 임계값을 넣지 않는다.
+장애 유형은 학습하지 않았고 Edge 규칙 점수도 이 서버 변경에 포함하지 않는다.
+원인 후보 점수는 window 단위이며 논문의 case 단위 평가 지표와 다르다.
+
+## Java 연결
+
+Java의 `sentrix-analysis-v1-draft` 요청 8개 필드를 그대로 반환한다.
+모델·특징 버전이 다르면409, 잘못된 UTC30초 구간은422다.
+기본 메타데이터 요청에는 특징값이 없으므로
+`ABSTAIN / FEATURE_INPUT_UNAVAILABLE / score=null / candidates=[]`를 반환한다.
+Java는 이를 성공적으로 처리된 **판정 보류**로 저장하며 자동 장애로 만들지 않는다.
+
+선택적으로 `SENTRIX_FEATURE_DIR`을 지정하면 다음 파일에서 준비된 특징을 읽는다.
+`<dir>/<environmentId>/<windowEnd의 UTC epoch 초>.json`
+파일은 최대1MiB이며 namespace·구간을 검증한다.
+
+```json
+{
+  "namespace": "sentrix",
+  "windowStart": "2026-11-22T06:00:00Z",
+  "windowEnd": "2026-11-22T06:00:30Z",
+  "features": {"featureSchemaVersion": "re2ob-v0-rel18-all58", "detection": {}, "nodes": {}}
+}
+```
+
+빈 features는 실행 예시가 아니며 위 스키마대로 채워야 한다.
+파일 생성기/실시간 관측 저장소 어댑터는 아직 없다. 특징 파일이 있으면 실제 탐지 점수는 계산하지만
+운영 기준점·연속 구간 판정 구현 전까지 `ABSTAIN / CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED`다.
+원본 데이터·모델 점수·사례를 만들어 채우지 않는다.
+
+## 검증과 남은 작업
+
+`.venv/bin/python -m unittest discover -s tests`.
+실제 frozen 아티팩트로 추론값을 직접 estimator 결과와 비교한다. 테스트의 합성 특징값은
+서빙 계산 검증 전용이며 실제 장애 데이터 평가·RCA 정확도·실시간 수집 검증이 아니다.
+고정 manifest의 numpy 버전2.5.4는 현재 설치 조합과 재현되지 않아 Python3.11/numpy1.26.4로 실행했다.
+sklearn1.5.2·LightGBM4.5.0은 아티팩트와 일치하며 입력별 추론 결과 비교를 수행한다.
+
+다음 작업은 정상 기준선 선정·온라인 원본조회·학습 feature 동등성·정상 구간 경보 기준값·연속 구간 상태 관리다.
+인증 없는 로컬 개발 서버이므로 loopback으로 실행한다.
