@@ -151,8 +151,8 @@ class Telemetry:
                 return
             for row in found:
                 trace_id=row['traceID']
-                if not re.fullmatch('[0-9a-fA-F]{32}',trace_id):raise FeatureUnavailable('INVALID_TRACE_ID')
-                ids.add(trace_id.lower())
+                if not re.fullmatch('[0-9a-fA-F]{1,32}',trace_id) or int(trace_id,16)==0:raise FeatureUnavailable('INVALID_TRACE_ID')
+                ids.add(trace_id.lower().zfill(32))
             if len(ids)>500:raise FeatureUnavailable('TRACE_QUERY_LIMIT')
         search(start,end)
         def read(trace_id):

@@ -53,11 +53,11 @@ class QueryTests(unittest.TestCase):
             if path=='/api/search':
                 if params['end']-params['start']>15:
                     return {'metrics':{'totalJobs':2,'completedJobs':1},'traces':[]}
-                return {'metrics':{'totalJobs':1,'completedJobs':1},'traces':[{'traceID':'a'*32}]}
+                return {'metrics':{'totalJobs':1,'completedJobs':1},'traces':[{'traceID':'a'}]}
             return {'status':'COMPLETE','trace':{'resourceSpans':[]}}
         self.assertEqual(Telemetry(self.config,models).spans(get,'sentrix',1000,1030),[])
         self.assertEqual(calls.count('/api/search'),3)
-        self.assertEqual(calls.count('/api/v2/traces/'+'a'*32),1)
+        self.assertEqual(calls.count('/api/v2/traces/'+'a'.zfill(32)),1)
 
     def test_unknown_environment_does_not_query(self):
         request=self.request.model_copy(update={'environmentId':2})
