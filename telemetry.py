@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pandas as pd
-from sentrix_features import compute_window, FeatureUnavailable
+from sentrix_features import FeatureUnavailable, finish_window, prepare_metric_window
 from sentrix_features.frozen.schema import CANDIDATES
 
 class Telemetry:
@@ -73,15 +73,23 @@ class Telemetry:
                     return json.loads(b''.join(chunks))
                 except ValueError:
                     raise upstream_error('invalid_json') from None
-            metrics=[];spans=[];logs=[]
-            for lo,hi in ((a,b),(start,end)):
-                metrics.extend(self.metrics(get,item['namespace'],lo,hi))
-                spans.extend(self.spans(get,item['namespace'],lo,hi))
-                logs.extend(self.logs(get,item['namespace'],lo,hi))
-        return compute_window(pd.DataFrame(metrics,columns=['t','service','signal','value']),
-                pd.DataFrame(spans,columns=['t','dur_s','service','parent_service','parent_dur_s','err','parent_err']),
-                pd.DataFrame(logs,columns=['t','service','err']),start,end,a,b,
-                self.models.rank_features,self.models.det_features)
+            intervals = ((a, b), (start, end))
+            metrics = []
+            for lo, hi in intervals:
+                metrics.extend(self.metrics(get, item['namespace'], lo, hi))
+            metric_window = prepare_metric_window(
+                pd.DataFrame(metrics, columns=['t', 'service', 'signal', 'value']), start, end, a, b
+            )
+            spans, logs = [], []
+            for lo, hi in intervals:
+                spans.extend(self.spans(get, item['namespace'], lo, hi))
+                logs.extend(self.logs(get, item['namespace'], lo, hi))
+        return finish_window(
+            metric_window,
+            pd.DataFrame(spans, columns=['t','dur_s','service','parent_service','parent_dur_s','err','parent_err']),
+            pd.DataFrame(logs, columns=['t','service','err']),
+            self.models.rank_features, self.models.det_features
+        )
 
     @staticmethod
     def expressions(ns):

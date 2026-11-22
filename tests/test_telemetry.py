@@ -43,6 +43,16 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(len(prom),12)
         self.assertTrue(all('namespace="sentrix"' in r.url.params['query'] for r in prom))
         self.assertTrue(all(r.url.params['step']=='5' for r in prom))
+    def test_sparse_metrics_stop_before_spans_or_logs(self):
+        def sparse(request):
+            self.assertEqual(request.url.host, 'prom')
+            start = int(request.url.params['start'])
+            result = [{'metric': {'deployment': 'frontend'}, 'values': [[start, '1']]}]
+            return httpx.Response(200, json={'status': 'success', 'data': {'resultType': 'matrix', 'result': result}})
+
+        with self.assertRaisesRegex(FeatureUnavailable, '^INSUFFICIENT_METRIC_SAMPLES$'):
+            Telemetry(self.config, models, httpx.MockTransport(sparse)).prepare(self.request)
+
     def test_partial_search_is_not_successful_features(self):
         self.partial=True
         with self.assertRaisesRegex(FeatureUnavailable,'TRACE_SEARCH_INCOMPLETE'):

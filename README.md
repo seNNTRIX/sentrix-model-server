@@ -108,6 +108,7 @@ export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
 
 - Prometheus 전용 query_range:5초 격자, 원본 최근5초 시각 조건,60초 counter rate,
   CPU/limit·memory/limit와 수신·송신·drop 패킷 rate. Pod→ReplicaSet→Deployment 소유 관계로 서비스 식별.
+- 기준·대상 구간의 지표 품질을 먼저 검사한다. 표본 부족이 확인되면 Tempo와 Loki에 조회를 보내기 전에 분석을 보류한다.
 - Tempo:namespace TraceQL 검색 후 실제 trace상세를 조회해 부모를 trace내 ID로 연결한다.
   부모가 없는 비root span·부분검색·검색 상한 도달은 판정 보류한다. duration을 초로 변환한다.
 - Loki:baseline·현재 구간의 원본 로그를 조회하고 학습과 같은 level/error 규칙을 사용한다.
