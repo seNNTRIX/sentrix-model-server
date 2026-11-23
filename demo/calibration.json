@@ -1,0 +1,27 @@
+{
+ "threshold": 8.273113241110525e-06,
+ "quantile": 0.95,
+ "rule": "run alarm when 2 consecutive 30 s windows (10 s apart) score above the threshold",
+ "detector_sha256": "296b41ad1b9ac0257683b678a87f5530284d6efd565ba180d0cb912ec4a4c5c0",
+ "model_version": "re2ob-v2-freeze",
+ "source": {
+  "detection_table": "wt-dataset/data/features/re2ob-v0/detection.parquet",
+  "detection_sha256": "f41ae001f8d186e3413b756cee6458e2868c49b92fefefbefc86657642ee459e",
+  "frozen_detection_sha256": "c9b9ca4374e1566bcabe555e744aae4eb8f379663a8f25b9d2bec06e02014ffe",
+  "n_windows": 9176,
+  "n_normal_windows": 3600,
+  "n_cases": 90
+ },
+ "normal_score_summary": {
+  "median": 3.3243545664625677e-07,
+  "p90": 3.1436962447403318e-06,
+  "p99": 4.378975929968578e-05,
+  "max": 0.00023694297310717646
+ },
+ "versions": {
+  "lightgbm": "4.5.0",
+  "numpy": "1.26.4",
+  "pandas": "2.2.3"
+ },
+ "created_at": "2026-11-23T07:53:29+00:00"
+}
