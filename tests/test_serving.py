@@ -157,6 +157,26 @@ class ServingTests(unittest.TestCase):
         finally:
             for p in paths:p.unlink(missing_ok=True)
 
+    def test_pod_disappears_without_inventing_a_rank_or_closing_an_incident(self):
+        r = self.request()
+        current = self.features()
+        current['nodes']['checkoutservice'] = {key: None for key in self.schema['ranking']}
+        self.assertEqual(self.client.post('/v1/score', json=current).status_code, 422)
+        paths = self.write_pair(r, self.features(), current)
+        try:
+            with self.calibrated_client(1e-12) as client:
+                result = client.post('/v1/analyses', json=r).json()
+                self.assertEqual(result['decision'], 'ANOMALY')
+                self.assertEqual([c['service'] for c in result['candidates']], ['frontend'])
+                self.assertIn('checkoutservice', result['candidates'][0]['evidence'][-1])
+            with self.calibrated_client(0.999999) as client:
+                result = client.post('/v1/analyses', json=r).json()
+                self.assertEqual((result['decision'], result['abstainReason']), ('ABSTAIN', 'INCOMPLETE_NODE_COVERAGE'))
+                self.assertIsInstance(result['score'], float)
+        finally:
+            for path in paths:
+                path.unlink(missing_ok=True)
+
     def test_one_window_below_threshold_is_normal_without_candidates(self):
         r=self.request();paths=self.write_pair(r,self.features(),self.features())
         try:

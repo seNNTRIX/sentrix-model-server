@@ -80,14 +80,18 @@ class FrozenModels:
             raise ValueError('Calibration does not match the frozen detector')
         self.calibration = data
 
-    def score(self, data):
+    def score(self, data, *, observed_nodes_only=False):
         if set(data.detection) != set(self.det_features) or any(set(row) != set(self.rank_features) for row in data.nodes.values()):
             raise HTTPException(422, 'Feature keys must exactly match /v1/schema')
-        if not any(v is not None for v in data.detection.values()) or any(not any(v is not None for v in row.values()) for row in data.nodes.values()):
+        if not any(v is not None for v in data.detection.values()):
             raise HTTPException(422, 'Entirely missing features cannot be scored')
         services = sorted(data.nodes)
         if any(not name or len(name)>253 or any(ord(c)<32 for c in name) for name in services):
             raise HTTPException(422, 'Invalid service metadata')
+        observed = [s for s in services if any(v is not None for v in data.nodes[s].values())]
+        if not observed or (not observed_nodes_only and len(observed) != len(services)):
+            raise HTTPException(422, 'Entirely missing features cannot be scored')
+        services = observed
         detection = pd.DataFrame([[data.detection[c] for c in self.det_features]], columns=self.det_features, dtype=float)
         rank = np.array([[data.nodes[s][c] if data.nodes[s][c] is not None else self.ranker['nan_fill'] for c in self.rank_features] for s in services],dtype=float)
         probability = self.ranker['model'].predict_proba(rank)[:, list(self.ranker['model'].classes_).index(1)]
@@ -106,15 +110,30 @@ class FrozenModels:
         """bundles: feature bundles of [previous, current] window (10 s apart). Frozen alarm rule: both windows
         above the calibrated threshold -> ANOMALY with candidates, otherwise NORMAL."""
         from rca import candidates
-        outputs = [self.score(FeatureInput.model_validate({k: v for k, v in b.items() if k != 'edges'})) for b in bundles]
+        outputs = [self.score(FeatureInput.model_validate({k: v for k, v in b.items() if k != 'edges'}),
+                              observed_nodes_only=True) for b in bundles]
         current = outputs[-1]['detectionScore']
         if self.calibration is None:
             return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'CALIBRATION_REQUIRED'}
         threshold = self.calibration['threshold']
+        observed = [{node['service'] for node in output['nodes']} for output in outputs]
+        expected = set().union(*(bundle['nodes'] for bundle in bundles))
+        missing = expected - set.intersection(*observed)
         if not all(o['detectionScore'] > threshold for o in outputs):
+            if missing:
+                return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INCOMPLETE_NODE_COVERAGE'}
             return {'decision': 'NORMAL', 'score': current, 'candidates': [], 'abstainReason': None}
         windows = [{'probs': {n['service']: n['score'] for n in o['nodes']}, 'features': b} for o, b in zip(outputs, bundles)]
-        return {'decision': 'ANOMALY', 'score': current, 'candidates': candidates(windows), 'abstainReason': None}
+        ranked = candidates(windows)
+        if not ranked:
+            return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INCOMPLETE_NODE_COVERAGE'}
+        if missing:
+            coverage = f'두 구간 모두 관측된 서비스 {len(expected) - len(missing)}/{len(expected)}개로 서비스 순위를 계산했습니다.'
+            if len(missing) == 1:
+                coverage += f' 순위에서 제외된 서비스: {next(iter(missing))}.'
+            for item in ranked:
+                item['evidence'].append(coverage)
+        return {'decision': 'ANOMALY', 'score': current, 'candidates': ranked, 'abstainReason': None}
 
 
 def create_app(model_dir=None, feature_dir=None, calibration_file=None):
