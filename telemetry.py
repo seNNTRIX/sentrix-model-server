@@ -29,6 +29,9 @@ class Telemetry:
                 raise ValueError('Invalid telemetry environment')
             if 'httpEntryService' in item and item['httpEntryService'] not in CANDIDATES:
                 raise ValueError('Invalid HTTP entry service')
+            if 'requireOperationalEvidence' in item and (type(item['requireOperationalEvidence']) is not bool
+                    or (item['requireOperationalEvidence'] and not item.get('httpEntryService'))):
+                raise ValueError('Live alert confirmation needs an HTTP entry service')
             for name in ('prometheus','tempo','loki'):
                 u=urlsplit(item[name])
                 if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment or '..' in u.path:
@@ -157,12 +160,21 @@ class Telemetry:
             logs = list(reference['logs']) if reference is not None else []
             for lo, hi in intervals:
                 spans.extend(self.spans(get, item['namespace'], lo, hi, item.get('httpEntryService')))
-                logs.extend(self.logs(get, item['namespace'], lo, hi))
+                # Four 10-second pages cover the overlapping live decision windows even at peak load.
+                for t in range(int(lo), int(hi), 10):
+                    logs.extend(self.logs(get, item['namespace'], t, min(t + 10, hi)))
         span_frame = pd.DataFrame(spans, columns=['t','dur_s','service','parent_service','parent_dur_s','err','parent_err'])
         log_frame = pd.DataFrame(logs, columns=['t','service','err'])
-        return [finish_window(mw, span_frame, log_frame, self.models.rank_features, self.models.det_features,
-                              **({'return_edges': True} if return_edges else {}))
-                for mw in metric_windows]
+        bundles = [finish_window(mw, span_frame, log_frame, self.models.rank_features, self.models.det_features,
+                                 return_edges=return_edges) for mw in metric_windows]
+        if return_edges and item.get('requireOperationalEvidence'):
+            from operational import entry_baseline, symptom
+            entry = span_frame[(span_frame.service == item['httpEntryService']) & span_frame.parent_service.isna()]
+            baseline = entry_baseline(entry, a, b)
+            for bundle, (windows, stats), offset in zip(bundles, metric_windows, offsets):
+                bundle['operationalSymptom'] = symptom(entry, baseline, start-offset, end-offset,
+                                                       (len(windows)-1, stats), bundle['edges'])
+        return bundles
 
     @staticmethod
     def expressions(ns):

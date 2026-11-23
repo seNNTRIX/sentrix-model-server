@@ -119,7 +119,7 @@ class FrozenModels:
                 'decision':'UNDETERMINED',
                 'reason':'CONSECUTIVE_WINDOWS_REQUIRED' if threshold is not None else 'CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED'}
 
-    def decide(self, bundles):
+    def decide(self, bundles, symptoms=None):
         """bundles: feature bundles of [previous, current] window (10 s apart). Frozen alarm rule: both windows
         above the calibrated threshold -> ANOMALY with candidates, otherwise NORMAL."""
         from rca import candidates
@@ -132,7 +132,9 @@ class FrozenModels:
         observed = [{node['service'] for node in output['nodes']} for output in outputs]
         expected = set().union(*(bundle['nodes'] for bundle in bundles))
         missing = expected - set.intersection(*observed)
-        if not all(o['detectionScore'] > threshold for o in outputs):
+        if symptoms is not None and not any(symptoms) and None in symptoms:
+            return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INSUFFICIENT_OPERATIONAL_COVERAGE'}
+        if not all(o['detectionScore'] > threshold for o in outputs) or (symptoms is not None and not any(symptoms)):
             if missing:
                 return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INCOMPLETE_NODE_COVERAGE'}
             return {'decision': 'NORMAL', 'score': current, 'candidates': [], 'abstainReason': None}
@@ -249,7 +251,11 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
                 from sentrix_features import FeatureUnavailable
                 try:
                     bundles=app.state.telemetry.prepare_windows(request,(10,0),return_edges=True)
-                    result.update(models.decide(bundles))
+                    symptoms = ([bundle.pop('operationalSymptom') for bundle in bundles]
+                                if 'operationalSymptom' in bundles[0] else None)
+                    result.update(models.decide(bundles, symptoms))
+                    if symptoms is not None:
+                        logging.getLogger('uvicorn.error').info('Operational evidence job=%s windows=%s', request.jobId, symptoms)
                     logging.getLogger('uvicorn.error').info('Inference job=%s end=%s score=%s decision=%s', request.jobId, request.windowEnd.isoformat(), result['score'], result['decision'])
                 except FeatureUnavailable as failure:
                     result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason=str(failure))

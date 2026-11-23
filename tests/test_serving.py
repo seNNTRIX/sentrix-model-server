@@ -128,6 +128,17 @@ class ServingTests(unittest.TestCase):
                     {'source':'checkoutservice','target':'paymentservice','calls':40.0,'err':0.0,'p90':0.01,'base_p90':0.01,'base_err':0.0}]
         return f
 
+    def test_live_policy_keeps_raw_score_and_cannot_resolve_missing_data(self):
+        pair = [self.features_with_edges(), self.features_with_edges()]
+        with self.calibrated_client(1e-12) as client:
+            models = client.app.state.models
+            alarm = models.decide(pair, [False, 'call_latency'])
+            normal = models.decide(pair, [False, False])
+            unknown = models.decide(pair, [None, False])
+        self.assertEqual((alarm['decision'], normal['decision'], unknown['decision']), ('ANOMALY', 'NORMAL', 'ABSTAIN'))
+        self.assertEqual(alarm['score'], normal['score'])
+        self.assertEqual(unknown['abstainReason'], 'INSUFFICIENT_OPERATIONAL_COVERAGE')
+
     def test_uncalibrated_pair_abstains_with_score(self):
         r=self.request();paths=self.write_pair(r,self.features(),self.features())
         try:
