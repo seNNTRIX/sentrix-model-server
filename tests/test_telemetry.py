@@ -58,6 +58,9 @@ class QueryTests(unittest.TestCase):
     def test_reference_file_fetches_only_the_live_target_and_rejects_future_rows(self):
         source = Telemetry(self.config, models, httpx.MockTransport(self.handler))
         reference = source.capture_reference(1)
+        log_queries = [r.url.params for r in self.responses if r.url.host == 'loki']
+        self.assertEqual([(int(q['start']), int(q['end'])) for q in log_queries],
+                         [(t * 10**9, (t + 30) * 10**9 - 1) for t in range(1000, 1300, 30)])
         expected = source.prepare(self.request)
         path = Path(self.temp.name) / 'baseline.json'
         path.write_text(json.dumps(reference))

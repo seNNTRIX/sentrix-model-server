@@ -110,8 +110,15 @@ class Telemetry:
         data = self.reference_identity(environment_id, item)
         with self.reader(item, 'baseline', 300) as get:
             data['metrics'] = self.metrics(get, item['namespace'], a, b)
-            data['logs'] = self.logs(get, item['namespace'], a, b)
-            data['spans'] = self.spans(get, item['namespace'], a, b, item.get('httpEntryService'))
+            # Use analysis-sized queries so a healthy, busy reference does not
+            # overflow Loki's response budget or Tempo's trace search limit.
+            data['logs'], data['spans'] = [], []
+            start = a
+            while start < b:
+                end = min(start + 30, b)
+                data['logs'].extend(self.logs(get, item['namespace'], start, end))
+                data['spans'].extend(self.spans(get, item['namespace'], start, end, item.get('httpEntryService')))
+                start = end
         return data
 
     def prepare(self,request):
