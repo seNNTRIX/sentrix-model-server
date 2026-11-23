@@ -106,6 +106,30 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(calls.count('/api/search'),3)
         self.assertEqual(calls.count('/api/v2/traces/'+'a'.zfill(32)),1)
 
+    def test_only_confirmed_unavailable_deployment_can_lose_partial_samples(self):
+        self.config.write_text(json.dumps({'1': self.item | {
+            'httpEntryService': 'frontend', 'requireOperationalEvidence': True}}))
+        def partial_response(request):
+            response = self.handler(request)
+            if request.url.host != 'prom':
+                return response
+            params = request.url.params
+            if int(params['start']) != 1300:
+                return response
+            data = response.json()
+            for row in data['data']['result']:
+                if row['metric']['deployment'] == 'recommendationservice':
+                    row['values'] = row['values'][:1]
+            return httpx.Response(200, json=data)
+        adapter = Telemetry(self.config, models, httpx.MockTransport(partial_response))
+        with patch.object(adapter, 'unavailable_windows', return_value={0:{'paymentservice'}}):
+            with self.assertRaisesRegex(FeatureUnavailable,'INSUFFICIENT_METRIC_SAMPLES'):
+                adapter.prepare_windows(self.request,(0,),return_edges=True)
+        with patch.object(adapter, 'unavailable_windows', return_value={0:{'recommendationservice'}}):
+            result = adapter.prepare_windows(self.request,(0,),return_edges=True)[0]
+            self.assertEqual(result['operationalSymptom'],'resource_pressure')
+            self.assertEqual(set(result['nodes']),set(CANDIDATES))
+
     def test_http_entry_limits_search_but_default_keeps_namespace_scope(self):
         queries = []
         def get(provider,path,params):

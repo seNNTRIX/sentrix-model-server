@@ -7,6 +7,15 @@ from sentrix_features.frozen.schema import CANDIDATES
 
 
 class LiveEvidenceTests(unittest.TestCase):
+    def test_unavailable_window_requires_observed_zero_and_exact_timestamp(self):
+        from telemetry import Telemetry
+        def get(provider, path, params):
+            self.assertIn('min_over_time(kube_deployment_spec_replicas', params['query'])
+            self.assertIn('count_over_time', params['query'])
+            return {'status': 'success', 'data': {'result': [{'metric': {'deployment':'recommendationservice'}, 'values': [
+                [139, '0'], [149, '1'], [159, '0']]}]}}
+        self.assertEqual(Telemetry.unavailable_windows(get, 'sentrix', 150, (10, 0)), {10:{'recommendationservice'}})
+
     def test_empty_call_windows_do_not_supply_tail_evidence(self):
         calls = pd.DataFrame(columns=['t', 'parent_service', 'service', 'parent_dur_s'])
         self.assertFalse(tail_reference(calls, 0, 120))

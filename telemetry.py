@@ -148,6 +148,9 @@ class Telemetry:
             for lo, hi in intervals:
                 metrics.extend(self.metrics(get, item['namespace'], lo, hi))
             metric_frame = pd.DataFrame(metrics, columns=['t', 'service', 'signal', 'value'])
+            unavailable = {}
+            if return_edges and item.get('requireOperationalEvidence'):
+                unavailable = self.unavailable_windows(get, item['namespace'], end, offsets)
             metric_windows = []
             for offset in offsets:
                 window_end = end - offset
@@ -158,7 +161,16 @@ class Telemetry:
                         'Insufficient metric samples job=%s end=%s counts=%s', request.jobId,
                         datetime.fromtimestamp(window_end, timezone.utc).isoformat(), error.counts or 'no_target_samples'
                     )
-                    raise
+                    absent = unavailable.get(offset, set())
+                    if not error.counts or not set(error.counts).issubset(absent):
+                        raise
+                    # A confirmed unavailable deployment can lose cAdvisor mid-window.
+                    # Treat only its undersampled signals as missing, as in training.
+                    partial = metric_frame['t'].between(start-offset, window_end, inclusive='left')
+                    pairs = {(service, signal) for service, signals in error.counts.items() for signal in signals}
+                    keys = pd.MultiIndex.from_frame(metric_frame[['service','signal']])
+                    usable = metric_frame.loc[~(partial & keys.isin(pairs))]
+                    metric_windows.append(prepare_metric_window(usable, start-offset, window_end, a, b))
             spans = list(reference['spans']) if reference is not None else []
             logs = list(reference['logs']) if reference is not None else []
             for lo, hi in intervals:
@@ -183,10 +195,41 @@ class Telemetry:
                 if item.get('rankCallTails') and evidence != 'resource_pressure':
                     for edge in bundle['edges']:
                         edge.update(tails.get((edge['source'], edge['target']), {}))
+                if not evidence and offset in unavailable:
+                    evidence = 'deployment_unavailable'
                 if not evidence and tails:
                     evidence = 'call_tail_latency'
                 bundle['operationalSymptom'] = evidence
         return bundles
+
+    @staticmethod
+    def unavailable_windows(get, namespace, end, offsets):
+        # Two actual kube-state-metrics samples must show zero available replicas.
+        # Scaling a deployment to zero intentionally is not evidence of an outage.
+        labels = '{namespace="' + namespace + '",deployment=~"' + '|'.join(CANDIDATES) + '"}'
+        available = 'kube_deployment_status_replicas_available' + labels
+        desired = 'kube_deployment_spec_replicas' + labels
+        query = (f'(max_over_time({available}[30s]) == 0) and (count_over_time({available}[30s]) >= 2) '
+                 f'and (min_over_time({desired}[30s]) > 0) and (count_over_time({desired}[30s]) >= 2)')
+        last = int(end) - 1
+        try:
+            response = get('prometheus', '/api/v1/query_range', {
+                'query': query, 'start': last - max(offsets), 'end': last - min(offsets), 'step': 10})
+            if response.get('status') != 'success' or response.get('warnings'):
+                return {}
+            result = {}
+            for row in response['data']['result']:
+                service = row.get('metric', {}).get('deployment')
+                if service not in CANDIDATES:
+                    continue
+                for t, value in row['values']:
+                    offset = last - int(t)
+                    if value == '0' and offset in offsets:
+                        result.setdefault(offset, set()).add(service)
+            return result
+        except FeatureUnavailable:
+            # Availability is supplemental to the existing trace/resource checks.
+            return {}
 
     @staticmethod
     def expressions(ns):
