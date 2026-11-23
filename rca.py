@@ -88,10 +88,7 @@ def edge_evidence(d):
     return lines or ['호출 통계 변화로 산출']
 
 
-def candidates(windows, unavailable=()):
-    """windows: [previous, current], each {'probs': {service: p}, 'features': feature bundle with 'nodes' and
-    optional 'edges'}. Returns contract candidates (rank, kind, service/source/target, faultType, score,
-    evidence)."""
+def node_candidates(windows, unavailable=(), cpu_leader=None):
     prev, cur = windows
     services = sorted(set(prev['probs']) & set(cur['probs']))
     node_score = {s: (prev['probs'][s] + cur['probs'][s]) / 2 for s in services}
@@ -101,6 +98,8 @@ def candidates(windows, unavailable=()):
     nodes = sorted(node_score, key=lambda s: (-node_score[s], s))
     if outage is not None:
         nodes = [outage] + [s for s in nodes if s != outage]
+    elif cpu_leader in node_score:
+        nodes = [cpu_leader] + [s for s in nodes if s != cpu_leader]
     node_items = []
     for service in nodes[:N_NODE]:
         score = node_score.get(service)
@@ -115,7 +114,12 @@ def candidates(windows, unavailable=()):
             evidence.append('모델 입력 부족으로 이 후보의 점수는 목표 대비 가용 복제본 손실률(100%)을 표시합니다.')
         node_items.append({'kind': 'NODE', 'service': service, 'source': None, 'target': None,
                            'faultType': NODE_TYPE, 'score': float(score), 'evidence': evidence})
+    return node_items, outage
 
+def candidates(windows, unavailable=()):
+    """Original mixed-family ranking, kept for frozen and previously deployed model versions."""
+    prev, cur = windows
+    node_items, outage = node_candidates(windows, unavailable)
     s_prev, _ = edge_window_scores(prev['features'].get('edges', []))
     s_cur, detail = edge_window_scores(cur['features'].get('edges', []))
     keys = sorted(set(s_prev) & set(s_cur))
@@ -172,3 +176,40 @@ def priority_reason(first, outage, tail_delta, edge_first, legacy_edges, detail,
             why = ('가장 크게 변한 경로도 호출 지연 p90 1.5배·오류율 +5%p 기준에 못 미쳐, '
                    '서비스 모델 점수 1위를 먼저 확인합니다.')
     return PRIORITY_PREFIX + why
+
+
+def select_family(bundles, symptoms):
+    current = bundles[-1]
+    unavailable = current.get('unavailableDeployments', [])
+    if unavailable:
+        return [], None, '분석 기준 · 가용 복제본이 0개로 관측된 서비스가 있어 서비스 내부 원인을 분석했습니다.'
+    pressure = current.get('cpuPressure', {})
+    if pressure:
+        if len(pressure) == 1:
+            service, (baseline, cpu) = next(iter(pressure.items()))
+            return [], service, f'분석 기준 · {service}의 CPU 한도 대비 사용률이 {baseline:.0%}에서 {cpu:.0%}로 올랐습니다.'
+        return [], None, '분석 기준 · 여러 서비스에서 CPU 포화가 관측되어 서비스별 지표를 비교했습니다.'
+    paths = [edge for edge in current['edges'] if edge.get('pathEvidence')]
+    if paths:
+        return paths, None, None
+    if 'entry_traffic' in symptoms:
+        return [], None, '분석 기준 · 진입 요청량이 증가해 서비스별 부하 변화를 비교했습니다.'
+    return [], None, '분석 기준 · 수신 처리 외 구간의 지연 증가를 확인할 근거가 부족해 서비스별 지표를 비교했습니다.'
+
+
+def measured_edge_candidates(bundles, paths):
+    before, _ = edge_window_scores(bundles[0]['edges'])
+    now, _ = edge_window_scores(bundles[1]['edges'])
+    scored = []
+    for edge in paths:
+        key = (edge['source'], edge['target'])
+        if key not in before or key not in now:
+            continue
+        score = (before[key] + now[key]) / 2
+        proof = edge['pathEvidence']
+        reason = (f"분석 기준 · 수신 처리 외 p{proof['percentile']}이 {proof['before']*1000:.1f} → {proof['after']*1000:.1f} ms로 늘었고, "
+                  f"같은 호출의 수신 처리 시간은 {proof['calleeBefore']*1000:.1f} → {proof['calleeAfter']*1000:.1f} ms였습니다.")
+        scored.append((proof['growth'], score, key, {'kind':'EDGE', 'source':key[0], 'target':key[1], 'service':None,
+                      'faultType':EDGE_TYPE, 'score':score, 'evidence':[reason, *edge_evidence(edge)]}))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [item for _, _, _, item in scored[:N_EDGE]]

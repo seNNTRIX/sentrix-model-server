@@ -2,11 +2,32 @@ import unittest
 
 import pandas as pd
 
-from operational import entry_baseline, call_tails, symptom, tail_reference
+from operational import entry_baseline, call_tails, symptom, tail_reference, measured_paths, route_reference, high_cpu
 from sentrix_features.frozen.schema import CANDIDATES
 
 
 class LiveEvidenceTests(unittest.TestCase):
+    def test_matched_path_signal_requires_volume_and_stable_receiver(self):
+        calls = pd.DataFrame({'t':[i/4 for i in range(600)], 'parent_service':'web',
+                              'service':'catalog', 'dur_s':.001, 'parent_dur_s':.003})
+        ref = route_reference(calls, 0, 120)
+        measure = lambda: measured_paths(calls, ref, 120, 150)
+        self.assertEqual(measure(), {})
+        calls.loc[calls.t >= 149, 'parent_dur_s'] = .203
+        self.assertEqual(measure()[('web','catalog')]['percentile'], 99)
+        calls.loc[calls.t >= 120, ['parent_dur_s', 'dur_s']] = [.240, .035]
+        self.assertEqual(measure(), {})
+        calls.loc[calls.t >= 120, 'dur_s'] = .001
+        self.assertEqual(measure()[('web','catalog')]['percentile'], 90)
+        self.assertEqual(measured_paths(calls, ref, 145, 150), {})
+        self.assertEqual(measured_paths(calls, route_reference(calls, 0, 60), 120, 150), {})
+
+    def test_cpu_pressure_requires_measured_rise_above_limit_fraction(self):
+        stats = {(i,'paymentservice'):{'cpu_limit_ratio_n':6, 'cpu_limit_ratio_mean':.03} for i in range(5)}
+        stats[(4,'paymentservice')]['cpu_limit_ratio_mean'] = .94
+        self.assertEqual(high_cpu(stats,4), {'paymentservice':(.03,.94)})
+        stats[(4,'paymentservice')]['cpu_limit_ratio_n'] = 2
+        self.assertEqual(high_cpu(stats,4), {})
     def test_unavailable_window_requires_observed_zero_and_exact_timestamp(self):
         from telemetry import Telemetry
         def get(provider, path, params):

@@ -16,6 +16,8 @@ import pandas as pd
 from sentrix_features import FeatureUnavailable, InsufficientMetricSamples, finish_window, prepare_metric_window
 from sentrix_features.frozen.schema import CANDIDATES
 
+CAUSE_ROUTING = 'observed-path-v1'
+
 class Telemetry:
     def __init__(self, config_path, models, transport=None, *, load_references=True):
         self.config=json.loads(Path(config_path).read_text())
@@ -35,6 +37,8 @@ class Telemetry:
             if 'rankCallTails' in item and (type(item['rankCallTails']) is not bool
                     or (item['rankCallTails'] and not item.get('requireOperationalEvidence'))):
                 raise ValueError('Tail ranking needs live operational evidence')
+            if 'causeRouting' in item and (item['causeRouting'] != CAUSE_ROUTING or not item.get('rankCallTails')):
+                raise ValueError('Cause routing needs live evidence and measured call tails')
             for name in ('prometheus','tempo','loki'):
                 u=urlsplit(item[name])
                 if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment or '..' in u.path:
@@ -130,7 +134,7 @@ class Telemetry:
     def prepare(self,request):
         return self.prepare_windows(request, (0,))[0]
 
-    def prepare_windows(self, request, offsets, return_edges=False):
+    def prepare_windows(self, request, offsets, return_edges=False, route_causes=False):
         """Features for each window [start-o, end-o) for o in offsets (multiples of 10 s), reading the stores
         once for the union of the windows. Used with offsets (10, 0) for the two-consecutive-window alarm."""
         item=self.config.get(str(request.environmentId))
@@ -189,9 +193,19 @@ class Telemetry:
             calls = span_frame[span_frame.parent_service.notna() & (span_frame.parent_service != span_frame.service)
                                & span_frame.parent_dur_s.notna()]
             reference_p99 = tail_reference(calls, a, b)
+            if route_causes:
+                from operational import high_cpu, measured_paths, route_reference
+                reference_paths = route_reference(calls, a, b)
             for bundle, (windows, stats), offset in zip(bundles, metric_windows, offsets):
                 evidence = symptom(entry, baseline, start-offset, end-offset, (len(windows)-1, stats), bundle['edges'])
                 tails = call_tails(calls, reference_p99, start-offset, end-offset)
+                if route_causes:
+                    bundle['cpuPressure'] = high_cpu(stats, len(windows)-1)
+                    paths = measured_paths(calls, reference_paths, start-offset, end-offset)
+                    for edge in bundle['edges']:
+                        proof = paths.get((edge['source'], edge['target']))
+                        if proof:
+                            edge['pathEvidence'] = proof
                 if item.get('rankCallTails') and evidence != 'resource_pressure':
                     for edge in bundle['edges']:
                         edge.update(tails.get((edge['source'], edge['target']), {}))

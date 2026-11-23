@@ -22,6 +22,7 @@ CONTRACT = 'sentrix-analysis-v1-draft'
 MODEL_VERSION = 're2ob-v2-freeze'
 # The actual ordered feature lists are exposed by /v1/schema, not the campaign YAML.
 FEATURE_VERSION = 're2ob-v0-rel18-all58'
+ROUTED_MODEL_SUFFIX = '-route1'
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
@@ -93,7 +94,7 @@ class FrozenModels:
             raise ValueError('Calibration does not match the frozen detector')
         self.calibration = data
 
-    def score(self, data, *, observed_nodes_only=False):
+    def observed_services(self, data, observed_nodes_only):
         if set(data.detection) != set(self.det_features) or any(set(row) != set(self.rank_features) for row in data.nodes.values()):
             raise HTTPException(422, 'Feature keys must exactly match /v1/schema')
         if not any(v is not None for v in data.detection.values()):
@@ -104,14 +105,26 @@ class FrozenModels:
         observed = [s for s in services if any(v is not None for v in data.nodes[s].values())]
         if not observed or (not observed_nodes_only and len(observed) != len(services)):
             raise HTTPException(422, 'Entirely missing features cannot be scored')
-        services = observed
+        return observed
+
+    def detection_score(self, data):
         detection = pd.DataFrame([[data.detection[c] for c in self.det_features]], columns=self.det_features, dtype=float)
+        score = float(self.detector.predict(detection, num_threads=1)[0])
+        if not math.isfinite(score):
+            raise HTTPException(503, 'Non-finite inference output')
+        return score
+
+    def node_probabilities(self, data, services):
         rank = np.array([[data.nodes[s][c] if data.nodes[s][c] is not None else self.ranker['nan_fill'] for c in self.rank_features] for s in services],dtype=float)
         probability = self.ranker['model'].predict_proba(rank)[:, list(self.ranker['model'].classes_).index(1)]
-        score = float(self.detector.predict(detection, num_threads=1)[0])
-        ordered = sorted(zip(services, probability), key=lambda x: (-x[1],x[0]))
-        if not math.isfinite(score) or not all(math.isfinite(float(p)) for _,p in ordered):
+        if not np.isfinite(probability).all():
             raise HTTPException(503, 'Non-finite inference output')
+        return dict(zip(services, map(float, probability)))
+
+    def score(self, data, *, observed_nodes_only=False):
+        services = self.observed_services(data, observed_nodes_only)
+        score = self.detection_score(data)
+        ordered = sorted(self.node_probabilities(data, services).items(), key=lambda x: (-x[1],x[0]))
         threshold = self.calibration['threshold'] if self.calibration else None
         return {'modelVersion': self.model_version, 'featureSchemaVersion': FEATURE_VERSION, 'detectionScore':score,
                 'nodes':[{'rank':i+1,'service':s,'score':float(p)} for i,(s,p) in enumerate(ordered)],
@@ -119,33 +132,53 @@ class FrozenModels:
                 'decision':'UNDETERMINED',
                 'reason':'CONSECUTIVE_WINDOWS_REQUIRED' if threshold is not None else 'CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED'}
 
-    def decide(self, bundles, symptoms=None):
+    def decide(self, bundles, symptoms=None, *, route_causes=False):
         """bundles: feature bundles of [previous, current] window (10 s apart). Frozen alarm rule: both windows
         above the calibrated threshold -> ANOMALY with candidates, otherwise NORMAL."""
-        from rca import candidates
+        from rca import candidates, measured_edge_candidates, node_candidates, select_family
         metadata = {'edges'} if symptoms is None else {'edges', 'unavailableDeployments'}
-        outputs = [self.score(FeatureInput.model_validate({k: v for k, v in b.items() if k not in metadata}),
-                              observed_nodes_only=True) for b in bundles]
-        current = outputs[-1]['detectionScore']
+        if route_causes:
+            metadata.add('cpuPressure')
+        inputs = [FeatureInput.model_validate({k: v for k, v in b.items() if k not in metadata}) for b in bundles]
+        services = [self.observed_services(data, True) for data in inputs]
+        scores = [self.detection_score(data) for data in inputs]
+        current = scores[-1]
         if self.calibration is None:
             return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'CALIBRATION_REQUIRED'}
         threshold = self.calibration['threshold']
-        observed = [{node['service'] for node in output['nodes']} for output in outputs]
+        observed = [set(names) for names in services]
         expected = set().union(*(bundle['nodes'] for bundle in bundles))
         missing = expected - set.intersection(*observed)
         if symptoms is not None and not any(symptoms) and None in symptoms:
             return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INSUFFICIENT_OPERATIONAL_COVERAGE'}
-        if not all(o['detectionScore'] > threshold for o in outputs) or (symptoms is not None and not any(symptoms)):
+        if not all(score > threshold for score in scores) or (symptoms is not None and not any(symptoms)):
             if missing:
                 return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INCOMPLETE_NODE_COVERAGE'}
             return {'decision': 'NORMAL', 'score': current, 'candidates': [], 'abstainReason': None}
-        windows = [{'probs': {n['service']: n['score'] for n in o['nodes']}, 'features': b} for o, b in zip(outputs, bundles)]
         unavailable = bundles[-1].get('unavailableDeployments', ()) if symptoms is not None else ()
-        ranked = candidates(windows, unavailable)
+        ranked = []
+        if route_causes:
+            paths, cpu_leader, reason = select_family(bundles, symptoms)
+            if paths:
+                ranked = measured_edge_candidates(bundles, paths)
+                reason = '분석 기준 · 같은 호출 경로에서 두 구간의 점수를 계산할 표본이 부족해 서비스별 지표를 비교했습니다.'
+        if not ranked:
+            windows = [{'probs': self.node_probabilities(data, names), 'features': b}
+                       for data, names, b in zip(inputs, services, bundles)]
+            if route_causes:
+                ranked, _ = node_candidates(windows, unavailable, cpu_leader)
+                for item in ranked:
+                    item['evidence'].insert(0, reason)
+            else:
+                ranked = candidates(windows, unavailable)
+        if route_causes:
+            ranked = [{'rank': i, **item} for i, item in enumerate(ranked, 1)]
         if not ranked:
             return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INCOMPLETE_NODE_COVERAGE'}
         if missing:
             coverage = f'두 구간 모두 관측되어 모델 점수를 계산한 서비스는 {len(expected) - len(missing)}/{len(expected)}개입니다.'
+            if route_causes and ranked[0]['kind'] == 'EDGE':
+                coverage = f'두 구간에서 모델 입력이 관측된 서비스는 {len(expected) - len(missing)}/{len(expected)}개입니다.'
             if len(missing) == 1:
                 coverage += f' 모델 입력이 불완전한 서비스: {next(iter(missing))}.'
             for item in ranked:
@@ -187,7 +220,10 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
     @app.get('/health')
     def health():
         m=app.state.models
+        routed = {env:m.model_version + ROUTED_MODEL_SUFFIX for env, cfg in app.state.telemetry.config.items()
+                  if cfg.get('causeRouting')} if app.state.telemetry and not (feature_dir or os.environ.get('SENTRIX_FEATURE_DIR')) else {}
         return {'status':'UP','modelStatus':'READY','modelVersion':m.model_version,'featureSchemaVersion':FEATURE_VERSION,
+                'environmentModelVersions':routed,
                 'onlineFeatureStatus':'QUERY_CONFIGURED' if app.state.telemetry else 'FILE_INPUT_ONLY',
                 'automaticDetection':'CALIBRATED_TWO_WINDOW' if m.calibration else 'NOT_CONFIGURED',
                 'threshold':m.calibration['threshold'] if m.calibration else None}
@@ -242,20 +278,23 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
 
     @app.post('/v1/analyses')
     def analyse(request: Request):
-        if request.modelVersion != app.state.models.model_version or request.featureSchemaVersion != FEATURE_VERSION:
+        models=app.state.models
+        root=feature_dir or os.environ.get('SENTRIX_FEATURE_DIR')
+        route_causes = request.modelVersion == models.model_version + ROUTED_MODEL_SUFFIX
+        route_config = app.state.telemetry.config.get(str(request.environmentId), {}) if app.state.telemetry else {}
+        allowed_routing = route_causes and bool(route_config.get('causeRouting')) and not root
+        if (request.modelVersion != models.model_version and not allowed_routing) or request.featureSchemaVersion != FEATURE_VERSION:
             raise HTTPException(409,'Model or feature version mismatch')
         result=request.model_dump(mode='json')
         result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason='FEATURE_INPUT_UNAVAILABLE')
-        models=app.state.models
-        root=feature_dir or os.environ.get('SENTRIX_FEATURE_DIR')
         if not root:
             if app.state.telemetry:
                 from sentrix_features import FeatureUnavailable
                 try:
-                    bundles=app.state.telemetry.prepare_windows(request,(10,0),return_edges=True)
+                    bundles=app.state.telemetry.prepare_windows(request,(10,0),return_edges=True,route_causes=route_causes)
                     symptoms = ([bundle.pop('operationalSymptom') for bundle in bundles]
                                 if 'operationalSymptom' in bundles[0] else None)
-                    result.update(models.decide(bundles, symptoms))
+                    result.update(models.decide(bundles, symptoms, route_causes=route_causes))
                     if symptoms is not None:
                         logging.getLogger('uvicorn.error').info('Operational evidence job=%s windows=%s', request.jobId, symptoms)
                     logging.getLogger('uvicorn.error').info('Inference job=%s end=%s score=%s decision=%s', request.jobId, request.windowEnd.isoformat(), result['score'], result['decision'])

@@ -156,6 +156,61 @@ class ServingTests(unittest.TestCase):
         self.assertEqual(alarm['score'], normal['score'])
         self.assertEqual(unknown['abstainReason'], 'INSUFFICIENT_OPERATIONAL_COVERAGE')
 
+    def test_routed_alert_runs_at_most_one_ranking_family(self):
+        from unittest.mock import patch
+        pair = [self.features_with_edges(), self.features_with_edges()]
+        current = pair[-1]
+        edge = current['edges'][0]
+        edge['pathEvidence'] = dict(percentile=90, growth=.18, before=.01, after=.19, calleeBefore=.001, calleeAfter=.001)
+        with self.calibrated_client(1e-12) as client:
+            models = client.app.state.models
+            mixed = models.decide(pair, [False, 'call_latency'])
+            with patch.object(models.ranker['model'], 'predict_proba', side_effect=AssertionError('RF on path/normal branch')):
+                path = models.decide(pair, [False, 'call_latency'], route_causes=True)
+                self.assertEqual([c['kind'] for c in path['candidates']], ['EDGE'])
+                self.assertEqual(path['score'], mixed['score'])
+                self.assertEqual(path['candidates'][0]['score'], next(c['score'] for c in mixed['candidates'] if c['kind']=='EDGE' and c['source']=='frontend'))
+                self.assertIn('수신 처리 외 p90', path['candidates'][0]['evidence'][0])
+                self.assertEqual(models.decide(pair, [False,False], route_causes=True)['decision'], 'NORMAL')
+            current['unavailableDeployments'] = ['checkoutservice']
+            nodes = models.decide(pair, [False, 'deployment_unavailable'], route_causes=True)['candidates']
+            self.assertEqual({c['kind'] for c in nodes}, {'NODE'})
+            self.assertEqual(nodes[0]['service'], 'checkoutservice')
+            self.assertIn('가용 복제본', nodes[0]['evidence'][0])
+            current['unavailableDeployments'] = []
+            current['cpuPressure'] = {'checkoutservice':(.02,.97)}
+            nodes = models.decide(pair, [False,'resource_pressure'], route_causes=True)['candidates']
+            self.assertEqual((nodes[0]['service'], {c['kind'] for c in nodes}), ('checkoutservice', {'NODE'}))
+            self.assertIn('97%',nodes[0]['evidence'][0])
+            current['cpuPressure'] = {}
+            del edge['pathEvidence']
+            fallback = models.decide(pair,[False,'entry_traffic'],route_causes=True)
+            self.assertEqual({c['kind'] for c in fallback['candidates']}, {'NODE'})
+            self.assertIn('진입 요청량',fallback['candidates'][0]['evidence'][0])
+
+    def test_versioned_cause_routing_is_environment_scoped(self):
+        from unittest.mock import patch
+        from app import ROUTED_MODEL_SUFFIX
+        cfg = dict(namespace='sentrix', prometheus='http://prom', tempo='http://tempo', loki='http://loki',
+                   baselineStart='2025-01-01T00:00:00Z', baselineEnd='2025-01-01T00:05:00Z', baselineApproved=True,
+                   httpEntryService='frontend', requireOperationalEvidence=True, rankCallTails=True)
+        routed = MODEL_VERSION + ROUTED_MODEL_SUFFIX
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'sources.json'
+            path.write_text(json.dumps({'1':dict(cfg, causeRouting='observed-path-v1'),'2':cfg}))
+            with patch.dict('os.environ',{'SENTRIX_TELEMETRY_CONFIG':str(path)}), TestClient(create_app(MODEL_DIR)) as client:
+                self.assertEqual(client.get('/health').json()['environmentModelVersions'],{'1':routed})
+                request = {**self.request(),'modelVersion':routed}
+                self.assertEqual(client.post('/v1/analyses',json={**request,'environmentId':2}).status_code,409)
+                with patch('telemetry.Telemetry.prepare_windows', side_effect=lambda *a, **kw: [
+                         dict(self.features_with_edges(),operationalSymptom=False) for _ in range(2)]) as prepare:
+                    response = client.post('/v1/analyses',json=request)
+                    self.assertEqual(response.status_code,200)
+                    self.assertEqual(response.json()['modelVersion'],routed)
+                    self.assertTrue(prepare.call_args.kwargs['route_causes'])
+                    self.assertEqual(client.post('/v1/analyses',json=self.request()).status_code,200)
+                    self.assertFalse(prepare.call_args.kwargs['route_causes'])
+
     def test_confirmed_single_outage_precedes_statistical_candidates_even_outside_top_three(self):
         from rca import candidates
         bundle = self.features_with_edges()
