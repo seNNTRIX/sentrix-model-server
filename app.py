@@ -43,6 +43,19 @@ class Request(Strict):
             raise ValueError('Invalid analysis window')
         return self
 
+class LogSemanticsRequest(Strict):
+    environmentId: int = Field(gt=0)
+    namespace: str = Field(pattern=r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
+    windowEnd: datetime
+    windowSeconds: int = Field(default=30, ge=30, le=300)
+
+    @model_validator(mode='after')
+    def window(self):
+        b = self.windowEnd
+        if b.utcoffset() is None or b.microsecond or b.timestamp() % 10 or self.windowSeconds % 10 or b > datetime.now(timezone.utc):
+            raise ValueError('Invalid log window')
+        return self
+
 class FeatureInput(Strict):
     featureSchemaVersion: Literal['re2ob-v0-rel18-all58']
     detection: dict[str, float | None]
@@ -144,10 +157,26 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
         if calibration:
             app.state.models.load_calibration(calibration)
         app.state.telemetry = None
+        app.state.log_semantics = None
         config = os.environ.get('SENTRIX_TELEMETRY_CONFIG')
         if config:
             from telemetry import Telemetry
             app.state.telemetry = Telemetry(config, app.state.models)
+            if os.environ.get('SENTRIX_LOG_SEMANTICS_WARMUP') == '1':
+                # Load MiniLM and each environment's baseline map in the background so the first request is fast.
+                import threading
+                from log_semantics import LogSemantics, MiniLMEncoder
+                path = os.environ.get('SENTRIX_MINILM_PATH')
+                app.state.log_semantics = LogSemantics(app.state.telemetry, encoder_factory=lambda: MiniLMEncoder(path))
+                def warm():
+                    for key in list(app.state.telemetry.config):
+                        try:
+                            with app.state.log_semantics.lock:
+                                app.state.log_semantics.baseline(int(key))
+                            logging.getLogger('uvicorn.error').info('Log semantics baseline ready env=%s', key)
+                        except Exception as failure:  # warm-up must never stop the server
+                            logging.getLogger('uvicorn.error').warning('Log semantics warm-up env=%s failed: %s', key, failure)
+                threading.Thread(target=warm, daemon=True).start()
         yield
     app = FastAPI(title='SentriX frozen model server', lifespan=lifespan)
 
@@ -169,6 +198,29 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
     @app.post('/v1/score')
     def score(data: FeatureInput):
         return app.state.models.score(data)
+
+    @app.post('/v1/log-semantics')
+    def log_semantics(request: LogSemanticsRequest):
+        """Evidence view only: masked log sentences of the window vs the approved baseline (log_semantics.py).
+        Never changes /v1/analyses decisions or candidates."""
+        result = {'environmentId': request.environmentId, 'namespace': request.namespace,
+                  'windowEnd': request.windowEnd.isoformat(), 'windowSeconds': request.windowSeconds}
+        if not app.state.telemetry:
+            return result | {'status': 'UNAVAILABLE', 'reason': 'TELEMETRY_NOT_CONFIGURED'}
+        from sentrix_features import FeatureUnavailable
+        from log_semantics import LogSemantics, MiniLMEncoder
+        if app.state.log_semantics is None:
+            path = os.environ.get('SENTRIX_MINILM_PATH')
+            app.state.log_semantics = LogSemantics(app.state.telemetry, encoder_factory=lambda: MiniLMEncoder(path))
+        try:
+            return result | app.state.log_semantics.analyse(request.environmentId, request.namespace, request.windowEnd, request.windowSeconds)
+        except FeatureUnavailable as failure:
+            return result | {'status': 'UNAVAILABLE', 'reason': str(failure)}
+        except ImportError:
+            return result | {'status': 'UNAVAILABLE', 'reason': 'LOG_SEMANTICS_NOT_INSTALLED'}
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
+            logging.getLogger('uvicorn.error').exception('Log semantics failed env=%s end=%s', request.environmentId, request.windowEnd.isoformat())
+            return result | {'status': 'UNAVAILABLE', 'reason': 'INVALID_TELEMETRY_RESPONSE'}
 
     def read_bundle(root, request, offset):
         """Feature file of window [start-offset, end-offset). File names come only from validated IDs and UTC times."""

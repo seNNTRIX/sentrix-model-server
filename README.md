@@ -178,3 +178,25 @@ Pod가 내려가 한 서비스의 특징 전체가 비어도 다른 서비스와
 - 모델은 장애 유형을 분류하지 않는다(METHOD-FREEZE-v2). `faultType`은 후보 범주(서비스 내부 / 호출 경로)만 적는다.
 - 표시 순서(평가되지 않은 화면 규칙): 가장 강한 호출 경로가 뚜렷하게 변했고(p90 1.5배 이상 또는 오류율 +5%p) 받는 서비스 자체 처리 시간은 변하지 않았으면 호출 경로 후보를 먼저, 아니면 서비스 후보를 먼저 둔다.
 - 실시간 30초 구간 판정이며, 오프라인 평가(장애 후 60~300초 평균)와 같은 성능을 보장하지 않는다.
+
+
+## 로그 의미 공간 (`/v1/log-semantics`, 근거 표시용)
+
+최근 로그 문장을 R8과 같은 규칙으로 가리고(mask) MiniLM(`all-MiniLM-L6-v2`, revision `1110a243…`)으로 임베딩해,
+정상 기준 구간(telemetry.json의 `baselineStart/End`, 판정과 같은 구간)의 문장과 비교한다. **판정·원인 후보에는 쓰지 않는다**
+(sentrix-collection R8: 로그 의미 거리를 순위 모델에 더해도 22개 사례에서 차이 없음).
+
+- 설치(선택): `pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1` 후 `pip install -r requirements-logs.txt`.
+  설치하지 않아도 서버는 동작하고 이 API만 `UNAVAILABLE / LOG_SEMANTICS_NOT_INSTALLED`를 준다.
+- 환경 변수: `SENTRIX_TELEMETRY_CONFIG`(필수), `SENTRIX_LOG_SEMANTICS_WARMUP=1`(시작할 때 모델과 정상 기준 지도를 미리 준비, 권장),
+  `SENTRIX_MINILM_PATH`(인터넷 없는 서버에서 미리 받아 둔 모델 폴더).
+- 요청: `POST /v1/log-semantics` `{"environmentId":1,"namespace":"sentrix","windowEnd":"…Z","windowSeconds":30}`
+  (windowEnd는 10초 격자, windowSeconds 30~300).
+- 응답: `status`(OK/UNAVAILABLE), `reason`, `baseline`(구간, 줄 수, 문장 수, 지도 방식), `lines`, `novel`(평소에 없던 문장 수·줄 수),
+  `services[]`(서비스별 정상/현재 초당 로그 수, `stopped`), `points[]`(서비스, 정제 문장, 줄 수, 오류 줄 수, `novel`, `distance`, `x`, `y`),
+  `baselinePoints[]`(정상 기준 문장의 지도 위치).
+- 평소에 없던 문장 = 그 서비스가 정상 기준 구간에 한 번도 남기지 않은 정제 문장. 거리 = 그 서비스 정상 문장과의 최소 코사인 거리.
+- 저장된 linux-v1 Pod 장애(paymentservice r02, 장애 100초 전까지 10분을 정상 기준)로 확인: 장애 후 30초에
+  frontend `request error | failed to complete the order: … failed to charge card`가 평소에 없던 문장(거리 0.62, 72줄),
+  paymentservice·emailservice는 로그 중단. 첫 호출(모델 로드·UMAP 컴파일) 약 95초, 이후 0.1초 안팎 → warm-up 권장.
+- 서버 사양 예: m6i.2xlarge(8 vCPU, 32 GB)에서 MiniLM CPU 추론과 UMAP은 메모리 1 GB 안팎.

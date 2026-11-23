@@ -1,0 +1,4 @@
+# Optional: live log semantic view (/v1/log-semantics). The core model server runs without these.
+# CPU-only torch: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+sentence-transformers==3.3.1
+umap-learn==0.5.7
