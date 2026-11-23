@@ -272,7 +272,12 @@ class Telemetry:
                         begin=int(span['startTimeUnixNano'])/1e9;finish=int(span['endTimeUnixNano'])/1e9
                         if finish<begin:raise FeatureUnavailable('INVALID_SPAN_TIME')
                         if wire_id(span['traceId'],16)!=trace_id.lower() or not wire_id(span['spanId']):raise FeatureUnavailable('TRACE_ID_MISMATCH')
-                        raw.append({'id':wire_id(span['spanId']),'parent':wire_id(span.get('parentSpanId','')),'t':begin,'dur_s':finish-begin,'service':svc,
+                        entry_http = (svc == http_entry_service
+                                      and str(span.get('kind')) in ('2', 'SPAN_KIND_SERVER')
+                                      and any(a.get('key') in ('http.method', 'http.request.method')
+                                              and a.get('value', {}).get('stringValue')
+                                              for a in span.get('attributes', [])))
+                        raw.append({'entry_http':entry_http,'id':wire_id(span['spanId']),'parent':wire_id(span.get('parentSpanId','')),'t':begin,'dur_s':finish-begin,'service':svc,
                             'err':int(str(span.get('status',{}).get('code',0)) in ('2','STATUS_CODE_ERROR'))})
             if len(raw)>5000:raise FeatureUnavailable('TRACE_DETAIL_LIMIT')
             byid={s['id']:s for s in raw}
@@ -286,8 +291,10 @@ class Telemetry:
             for s in raw:
                 if s['service'] not in CANDIDATES or not start<=s['t']<end:continue
                 parent=byid.get(s['parent'])
-                # An absent non-root parent would invent an incoming node call count.
-                if s['parent'] and parent is None:raise FeatureUnavailable('TRACE_PARENT_UNAVAILABLE')
+                # A traced external shopper supplies a parent ID without exporting its own span.
+                # Only the configured inbound HTTP entry can terminate at this boundary.
+                if s['parent'] and parent is None and not s['entry_http']:
+                    raise FeatureUnavailable('TRACE_PARENT_UNAVAILABLE')
                 rows.append({k:s[k] for k in ('t','dur_s','service','err')} | {'parent_service':parent['service'] if parent else None,'parent_dur_s':parent['dur_s'] if parent else None,'parent_err':parent['err'] if parent else None})
             return rows
         rows=[]

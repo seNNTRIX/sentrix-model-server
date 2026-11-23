@@ -144,6 +144,28 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(rows[1]['parent_service'],'frontend')
         self.assertAlmostEqual(rows[1]['parent_dur_s'],.1)
         self.assertEqual(rows[1]['err'],1)
+    def test_unexported_parent_is_allowed_only_on_configured_http_entry(self):
+        adapter = Telemetry(self.config, models)
+        span = {'traceId':'a'*32, 'spanId':'1'*16, 'parentSpanId':'2'*16,
+                'startTimeUnixNano':'1000000000000','endTimeUnixNano':'1000100000000',
+                'kind':'SPAN_KIND_SERVER',
+                'attributes':[{'key':'http.method','value':{'stringValue':'GET'}}]}
+        def get(provider, path, params):
+            if path == '/api/search':
+                return {'metrics':{'totalJobs':1,'completedJobs':1},'traces':[{'traceID':'a'*32}]}
+            attrs = [{'key':'service.namespace','value':{'stringValue':'sentrix'}},
+                     {'key':'service.name','value':{'stringValue':'frontend'}}]
+            return {'trace':{'resourceSpans':[{'resource':{'attributes':attrs},
+                                               'scopeSpans':[{'spans':[span]}]}]}}
+        rows = adapter.spans(get, 'sentrix', 1000, 1030, 'frontend')
+        self.assertIsNone(rows[0]['parent_service'])
+        self.assertIsNone(rows[0]['parent_dur_s'])
+        with self.assertRaisesRegex(FeatureUnavailable, 'TRACE_PARENT_UNAVAILABLE'):
+            adapter.spans(get, 'sentrix', 1000, 1030, 'checkoutservice')
+        span['kind'] = 'SPAN_KIND_CLIENT'
+        with self.assertRaisesRegex(FeatureUnavailable, 'TRACE_PARENT_UNAVAILABLE'):
+            adapter.spans(get, 'sentrix', 1000, 1030, 'frontend')
+
     def test_http_error_and_redirect_are_not_followed(self):
         for status in (302,500):
             transport=httpx.MockTransport(lambda r:httpx.Response(status,headers={'Location':'http://other'}))
