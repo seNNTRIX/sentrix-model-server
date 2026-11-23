@@ -11,6 +11,7 @@ Run with the dataset repository's venv (sentrix-features installed there with pi
 
 Per case (all times Unix seconds, 10 s grid):
   baseline   [ceil10(run_start+180), E0-30)   E0 = ceil10(onset-120); must be >= 300 s
+             (if shorter: start at ceil10(run_start+150); still < 300 s -> case excluded)
              (ends at the start of the first exported window: prepare_metric_window requires
               baseline_end <= window start)
   windows    windowEnd E = E0, E0+10, ..., floor10(removal+60); features of [E-30, E)
@@ -84,8 +85,10 @@ def main(argv=None):
             raise SystemExit(f'{case_id}: loader onset/removal differ from cases.parquet')
         e0 = ceil10(case.onset - 120)
         b_start, b_end = ceil10(case.run_start + 180), e0 - 30
+        if b_end - b_start < 300:   # sentrix_features needs >= 300 s: pull the start in by 30 s (warm-up 150 s)
+            b_start = ceil10(case.run_start + 150)
         if b_end - b_start < 300:
-            raise SystemExit(f'{case_id}: baseline {b_end - b_start} s < 300 s')
+            raise SystemExit(f'{case_id}: baseline {b_end - b_start} s < 300 s even from run_start+150; case excluded')
         e_last = floor10(case.removal + 60)
 
         grid_case = replace(case, onset=math.floor(case.onset / 5) * 5)   # UTC-aligned 5 s grid

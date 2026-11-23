@@ -184,6 +184,18 @@ dataset 저장소(wt-dataset) venv에서 실행한다. sentrix-features는 `pip 
 E와 E−10 파일이 모두 있어야 함)과 같되, core가 발생 시각을 30초 경계로 내림하므로
 **windowEnd E가 30의 배수(UTC epoch 초)인 구간만** 후보로 한다. 대시보드 "발생 시각" = E−30 (KST).
 
+### 기준 구간 규칙 보완 (2026-11-23, 결과를 보기 전에 기록)
+(c) currencyservice-r02-a2는 onset 오프셋이 605초라 기존 규칙(기준 구간 `[ceil10(run_start+180), E0−30)`,
+E0 = ceil10(onset−120))으로는 기준 구간이 270초다. `sentrix_features.prepare_metric_window`는 기준 구간 300초 이상을
+요구하므로(실시간 서버와 같은 조건) 특징 파일을 만들 수 없다. recommendationservice-r02(600.9초)도 같다.
+그래서 `export_replay.py`의 규칙을 다음과 같이 바꾼다 (이 run만의 예외가 아니라 규칙):
+
+- 기준 구간 시작 = ceil10(run_start+180). 이렇게 해서 기준 구간이 300초 미만이면 ceil10(run_start+150)으로 당긴다.
+  그래도 300초 미만이면 그 사례는 제외한다.
+- 대가: run 시작 후 대기 시간이 180초에서 150초로 30초 줄어든다. 분석 구간·시각 규칙은 그대로다.
+- (a)(b)(d)의 기존 파일은 기준 구간이 이미 300초 이상이라 규칙 변경의 영향이 없고 그대로 둔다.
+  (c)는 이 규칙으로 기준 구간 `[ceil10(run_start+150), E0−30)` = 300초.
+
 ### 검증·보고
 - 모델 서버: `SENTRIX_MODEL_DIR=demo/model-b-fold2`, `SENTRIX_FEATURE_DIR=demo/replay`,
   `SENTRIX_CALIBRATION_FILE=demo/model-b-fold2/calibration.json`, 요청 modelVersion `linuxv1-b-fold2`.
