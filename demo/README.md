@@ -83,3 +83,24 @@ dataset 저장소(wt-dataset) venv에서 실행한다. sentrix-features는 `pip 
 | c | 장애 전 12:00:40 | ABSTAIN (FEATURE_INPUT_UNAVAILABLE) | – | – |
 | d | 장애 중 07:20:20 | ABSTAIN (PREVIOUS_WINDOW_UNAVAILABLE) | 0.997 | – |
 | d | 장애 전 07:17:20 | ABSTAIN (PREVIOUS_WINDOW_UNAVAILABLE) | 0.903 | – |
+
+## 보완 계획 (2026-11-23, 결과를 보기 전에 기록 · 사후·시연용)
+
+원인: RE2-OB 기준값(8.27e-06)이 linux-v1 평소 점수(약 3e-4)보다 훨씬 낮아 장애 전에도 ANOMALY.
+모델·특징·2개 연속 규칙·95번째 백분위는 그대로 두고 **문턱만** 시연 환경(linux-v1) 정상 데이터로 다시 정한다.
+이 문턱은 보고하는 결과가 아니며 B 방식 결과와 별개다. 아래 규칙은 이 결과를 보고 바꾸지 않는다.
+
+### 환경 보정 기준값 (`calibrate_env.py` → `calibration-linuxv1.json`)
+- 입력: linux-v1-v0 `detection.parquet` 중 대조(control) run의 행만. 장애 run은 장애 전 구간을 포함해 전부 제외.
+- 대조 run 식별: `meta_kind == 'control'`, cases.parquet의 `kind == 'control'` run 목록과 일치해야 함.
+- 대조 run의 모든 행(normal·sham_active·recovered)의 탐지 점수 95번째 백분위. run 목록과 그 sha256을 기록.
+- `calibrate.py`의 기본 동작과 `calibration.json`은 바꾸지 않는다.
+
+### 시연 시각 규칙 (`select_times.py`, 특징 파일 존재 여부만 사용)
+- 장애 중: onset+60 ≤ windowEnd ≤ removal에서 그 구간과 10초 앞 구간 파일이 모두 있는 **첫** windowEnd.
+- 장애 전: windowEnd ≤ onset−30에서 두 파일이 모두 있는 **마지막** windowEnd.
+- 대시보드 "발생 시각" = windowStart = windowEnd−30 (KST).
+- (b) paymentservice Pod run에 장애 중 시각이 없으면 적격 pod_failure checkoutservice run 중 onset 오프셋이 가장 큰 run
+  (lv1_linux-v1-pod-checkoutservice-r03)으로 교체하고 `export_replay.py`로 파일을 만든다.
+- 검증: `SENTRIX_FEATURE_DIR=demo/replay`, `SENTRIX_CALIBRATION_FILE=demo/calibration-linuxv1.json`으로 두 시각과
+  전체 시간대(windowEnd onset−120 ~ removal+60)의 decision을 기록한다. 장애 전이 ANOMALY여도 그대로 보고한다.
