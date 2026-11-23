@@ -140,4 +140,35 @@ def candidates(windows, unavailable=()):
     items = edge_items + node_items if edge_first else node_items + edge_items
     items.sort(key=lambda item: (outage is not None and item['service'] != outage,
                                  (item['source'], item['target']) not in tail_delta))
+    if items:
+        items[0]['evidence'] = list(items[0]['evidence']) + [priority_reason(
+            items[0], outage, tail_delta, edge_first, legacy_edges, detail if legacy_edges else {}, cur)]
     return [{'rank': i + 1, **item} for i, item in enumerate(items)]
+
+
+PRIORITY_PREFIX = '우선 확인 이유: '
+
+
+def priority_reason(first, outage, tail_delta, edge_first, legacy_edges, detail, cur):
+    """Why the overall first candidate is shown first (display rule, not an evaluated ranking). Node and edge
+    scores are on different scales, so the order between the two groups follows these rules, not the numbers."""
+    if outage is not None and first['service'] == outage:
+        why = 'Kubernetes에서 이 서비스만 가용 Pod 0개로 관측돼, 모델 점수와 관계없이 먼저 확인합니다.'
+    elif first['kind'] == 'EDGE' and (first['source'], first['target']) in tail_delta:
+        why = ('이 경로에서 도착 서비스 처리 밖의 호출 지연 p99가 평소의 1.5배 이상, 20 ms 이상 늘었고 '
+               '도착 서비스 자체 처리 시간 p90은 1.5배 미만이라 서비스보다 경로를 먼저 확인합니다.')
+    elif first['kind'] == 'EDGE' and edge_first:
+        why = ('가장 크게 변한 경로가 뚜렷하게 변했고(호출 지연 p90 1.5배 이상 또는 오류율 +5%p 이상) '
+               '도착 서비스 자체 처리 시간 p90은 1.5배 미만이라 서비스보다 경로를 먼저 확인합니다.')
+    elif not legacy_edges:
+        why = '비교할 호출 경로 후보가 없어 서비스 모델 점수 1위를 먼저 확인합니다.'
+    else:
+        d = detail[legacy_edges[0][0]]
+        strong = (d['lr_abs'] >= STRONG_LR) or (np.isfinite(d['err_d']) and d['err_d'] >= STRONG_ERR)
+        if strong:
+            why = ('경로 변화는 뚜렷하지만 그 경로가 도착하는 서비스 자체 처리 시간도 1.5배 이상 늘어, '
+                   '서비스 내부를 먼저 확인합니다.')
+        else:
+            why = ('가장 크게 변한 경로도 호출 지연 p90 1.5배·오류율 +5%p 기준에 못 미쳐, '
+                   '서비스 모델 점수 1위를 먼저 확인합니다.')
+    return PRIORITY_PREFIX + why

@@ -285,3 +285,50 @@ class NamedModelVersionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 with TestClient(create_app(d,d,str(calib))):
                     pass
+
+class PriorityReasonTests(unittest.TestCase):
+    """Rank 1 carries one '우선 확인 이유:' line explaining why its group comes first (display rule)."""
+
+    def bundle(self):
+        nodes = {s: {'f_ct_in_p90_lr': 0.0} for s in ('frontend', 'checkoutservice', 'paymentservice')}
+        return {'nodes': nodes, 'edges': [
+            {'source': 'frontend', 'target': 'checkoutservice', 'calls': 40.0, 'err': 0.0, 'p90': 0.02, 'base_p90': 0.02, 'base_err': 0.0},
+            {'source': 'checkoutservice', 'target': 'paymentservice', 'calls': 40.0, 'err': 0.0, 'p90': 0.011, 'base_p90': 0.01, 'base_err': 0.0}]}
+
+    def reasons(self, result):
+        return [line for c in result for line in c['evidence'] if line.startswith('우선 확인 이유: ')]
+
+    def test_exactly_one_reason_on_rank_one(self):
+        from rca import candidates
+        b = self.bundle()
+        w = [{'features': b, 'probs': {'frontend': .6, 'checkoutservice': .2, 'paymentservice': .1}}] * 2
+        r = candidates(w)
+        self.assertEqual(len(self.reasons(r)), 1)
+        self.assertTrue(r[0]['evidence'][-1].startswith('우선 확인 이유: '))
+        self.assertEqual(r[0]['kind'], 'NODE')
+        self.assertIn('기준에 못 미쳐', r[0]['evidence'][-1])
+
+    def test_edge_first_and_outage_reasons(self):
+        from rca import candidates
+        b = self.bundle()
+        b['edges'][0]['p90'] = 0.2                     # 10x on frontend -> checkout, callee unchanged
+        w = [{'features': b, 'probs': {'frontend': .6, 'checkoutservice': .2, 'paymentservice': .1}}] * 2
+        r = candidates(w)
+        self.assertEqual(r[0]['kind'], 'EDGE')
+        self.assertIn('서비스보다 경로를 먼저', r[0]['evidence'][-1])
+        b['nodes']['checkoutservice']['f_ct_in_p90_lr'] = 1.0   # callee itself slowed
+        r = candidates(w)
+        self.assertEqual(r[0]['kind'], 'NODE')
+        self.assertIn('서비스 내부를 먼저', r[0]['evidence'][-1])
+        r = candidates(w, ['paymentservice'])
+        self.assertEqual(r[0]['service'], 'paymentservice')
+        self.assertIn('가용 Pod 0개', r[0]['evidence'][-1])
+        self.assertIn('가용 복제본은 0', r[0]['evidence'][0])
+        self.assertEqual(len(self.reasons(r)), 1)
+
+    def test_no_edges(self):
+        from rca import candidates
+        b = self.bundle(); b['edges'] = []
+        r = candidates([{'features': b, 'probs': {'frontend': .6, 'checkoutservice': .2, 'paymentservice': .1}}] * 2)
+        self.assertIn('경로 후보가 없어', r[0]['evidence'][-1])
+
