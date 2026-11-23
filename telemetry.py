@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pandas as pd
-from sentrix_features import FeatureUnavailable, finish_window, prepare_metric_window
+from sentrix_features import FeatureUnavailable, InsufficientMetricSamples, finish_window, prepare_metric_window
 from sentrix_features.frozen.schema import CANDIDATES
 
 class Telemetry:
@@ -135,8 +135,17 @@ class Telemetry:
             for lo, hi in intervals:
                 metrics.extend(self.metrics(get, item['namespace'], lo, hi))
             metric_frame = pd.DataFrame(metrics, columns=['t', 'service', 'signal', 'value'])
-            # Check every window's metric quality before spending the budget on traces and logs.
-            metric_windows = [prepare_metric_window(metric_frame, start-o, end-o, a, b) for o in offsets]
+            metric_windows = []
+            for offset in offsets:
+                window_end = end - offset
+                try:
+                    metric_windows.append(prepare_metric_window(metric_frame, start-offset, window_end, a, b))
+                except InsufficientMetricSamples as error:
+                    logging.getLogger(__name__).warning(
+                        'Insufficient metric samples job=%s end=%s counts=%s', request.jobId,
+                        datetime.fromtimestamp(window_end, timezone.utc).isoformat(), error.counts or 'no_target_samples'
+                    )
+                    raise
             spans = list(reference['spans']) if reference is not None else []
             logs = list(reference['logs']) if reference is not None else []
             for lo, hi in intervals:

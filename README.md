@@ -119,6 +119,7 @@ export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
   Java timeout을60초로 설정한다. 상한 도달 시 부분 데이터를 정상 특징으로 사용하지 않는다.
 - 조회 실패 시 서버 로그에서 분석 작업 ID(job)로 저장소(provider), 요청 종류(operation), HTTP 상태 또는 전송 오류 종류를 확인할 수 있다. 검색식·주소·trace ID·원문 응답은 기록하지 않는다.
   HTTP 실패 시 기존 API 사유는 `TELEMETRY_UPSTREAM_ERROR`다. 4MiB 초과는 `TELEMETRY_QUERY_LIMIT`, 전체 시간 초과를 확인한 경우는 `TELEMETRY_BUDGET_EXCEEDED`로 구분한다. 전송 시간 초과·일시적인 연결 오류는 8초 이상 예산이 남았을 때 동일한 GET을 한 번 재시도한다. 트레이스 상세 요청 하나가 실패하면 아직 시작하지 않은 상세 조회를 취소한다.
+- 대상 지표 표본 부족 시 서버 로그에 작업 ID·구간 종료와 서비스별 해당 신호의 표본 수를 남긴다. 예를 들어 `frontend/cpu_cores=2`에 해당하는 기록은 이 구간의 CPU 표본이 2개였다는 뜻이다. 대상 지표 전체가 비면 `no_target_samples`로 남긴다. 결과 API 사유는 `INSUFFICIENT_METRIC_SAMPLES`다.
 - 원본 저장소 쿼리 성공은 전체 계측 완전성의 보장이 아니다. 비계측 서비스·로그 누락 등은 결측으로 남는다.
 - 온라인 준비가 성공하면 실제 모델 점수를 계산한다. 경보 기준값·2개 연속 구간 상태 관리가 남아
   decision은 여전히 ABSTAIN/CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED다.

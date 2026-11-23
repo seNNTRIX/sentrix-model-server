@@ -80,8 +80,11 @@ class QueryTests(unittest.TestCase):
             result = [{'metric': {'deployment': 'frontend'}, 'values': [[start, '1']]}]
             return httpx.Response(200, json={'status': 'success', 'data': {'resultType': 'matrix', 'result': result}})
 
-        with self.assertRaisesRegex(FeatureUnavailable, '^INSUFFICIENT_METRIC_SAMPLES$'):
+        with self.assertLogs('telemetry',level='WARNING') as logs, self.assertRaisesRegex(FeatureUnavailable, '^INSUFFICIENT_METRIC_SAMPLES$'):
             Telemetry(self.config, models, httpx.MockTransport(sparse)).prepare(self.request)
+
+        self.assertIn("'cpu_cores': 1", logs.output[0])
+        self.assertIn('frontend', logs.output[0])
 
     def test_partial_search_is_not_successful_features(self):
         self.partial=True
