@@ -154,3 +154,38 @@ dataset 저장소(wt-dataset) venv에서 실행한다. sentrix-features는 `pip 
   (lv1_linux-v1-pod-checkoutservice-r03)으로 교체하고 `export_replay.py`로 파일을 만든다.
 - 검증: `SENTRIX_FEATURE_DIR=demo/replay`, `SENTRIX_CALIBRATION_FILE=demo/calibration-linuxv1.json`으로 두 시각과
   전체 시간대(windowEnd onset−120 ~ removal+60)의 decision을 기록한다. 장애 전이 ANOMALY여도 그대로 보고한다.
+
+## B fold 2 시연 계획 (2026-11-23, 결과를 보기 전에 기록)
+
+졸업 전시 시연을 **B 방식(주 결과) fold 2 모델**로 바꾼다. 방법·하이퍼파라미터는 바꾸지 않는다.
+아래 규칙은 결과를 보고 바꾸지 않는다.
+
+### 모델
+- Method B fold 2 모델: 학습 = RE2-OB 90 + linux-v1 반복 1·3 (반복 2는 학습에 쓰지 않음).
+  wt-dataset `evaluation/export_b_fold_model.py --fold 2`로 저장 → `demo/model-b-fold2/` (modelVersion `linuxv1-b-fold2`).
+- 문턱 = 그 fold 학습 정상 구간 점수의 95번째 백분위 (B 규칙 그대로, `demo/model-b-fold2/calibration.json`).
+- 저장 시 checks 3개(threshold, fold_avg5_rf18, saved_detector_matches)가 모두 true이고
+  versions가 scikit-learn 1.5.2 · lightgbm 4.5.0이어야 한다. 아니면 중단.
+
+### 사례 (반복 2 run만)
+| | 장애 | case_id | 비고 |
+|---|---|---|---|
+| a | network_delay | lv1_linux-v1-delay-front-product-r02 | 유지 |
+| b | pod_failure | lv1_linux-v1-pod-paymentservice-r02 | 유지 |
+| c | cpu_saturation | lv1_linux-v1-cpu-currencyservice-r02-a2 | 교체 (기존 r03은 학습 포함) |
+| d | packet_loss | lv1_linux-v1-loss-recommendation-product-r02 | 유지 |
+
+(c) 교체 규칙: 적격 cpu_saturation 반복 2 run 중 onset 오프셋 600초 이상에서 오프셋이 가장 큰 run.
+후보는 currencyservice-r02-a2 (605.0초), recommendationservice-r02 (600.9초) → currencyservice-r02-a2.
+특징 파일은 `export_replay.py`로 `demo/replay/1/`에 추가한다.
+
+### 시각 규칙
+기존 `select_times.py` 규칙(장애 중: onset+60 ≤ E ≤ removal의 첫 E, 장애 전: E ≤ onset−30의 마지막 E,
+E와 E−10 파일이 모두 있어야 함)과 같되, core가 발생 시각을 30초 경계로 내림하므로
+**windowEnd E가 30의 배수(UTC epoch 초)인 구간만** 후보로 한다. 대시보드 "발생 시각" = E−30 (KST).
+
+### 검증·보고
+- 모델 서버: `SENTRIX_MODEL_DIR=demo/model-b-fold2`, `SENTRIX_FEATURE_DIR=demo/replay`,
+  `SENTRIX_CALIBRATION_FILE=demo/model-b-fold2/calibration.json`, 요청 modelVersion `linuxv1-b-fold2`.
+- 사례별 장애 중·장애 전 decision, score, 문턱, 원인 후보 상위 3과 전체 시간대 30초 경계 decision 줄.
+- 결과가 NORMAL이거나 장애 전이 ANOMALY여도 그대로 보고하고 규칙을 바꾸지 않는다.
