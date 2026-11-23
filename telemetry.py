@@ -115,33 +115,38 @@ class Telemetry:
         return data
 
     def prepare(self,request):
+        return self.prepare_windows(request, (0,))[0]
+
+    def prepare_windows(self, request, offsets, return_edges=False):
+        """Features for each window [start-o, end-o) for o in offsets (multiples of 10 s), reading the stores
+        once for the union of the windows. Used with offsets (10, 0) for the two-consecutive-window alarm."""
         item=self.config.get(str(request.environmentId))
         if not item or item['namespace']!=request.namespace:
             raise FeatureUnavailable('TELEMETRY_ENVIRONMENT_NOT_CONFIGURED')
         a,b=(datetime.fromisoformat(item[n].replace('Z','+00:00')).timestamp() for n in ('baselineStart','baselineEnd'))
         start,end=request.windowStart.timestamp(),request.windowEnd.timestamp()
-        if b>start:
+        lead=max(offsets)
+        if b>start-lead:
             raise FeatureUnavailable('BASELINE_OVERLAPS_ANALYSIS')
         with self.reader(item, request.jobId, 45) as get:
             reference = self.references.get(str(request.environmentId))
-            intervals = ((start, end),) if reference is not None else ((a, b), (start, end))
+            intervals = ((start-lead, end),) if reference is not None else ((a, b), (start-lead, end))
             metrics = list(reference['metrics']) if reference is not None else []
             for lo, hi in intervals:
                 metrics.extend(self.metrics(get, item['namespace'], lo, hi))
-            metric_window = prepare_metric_window(
-                pd.DataFrame(metrics, columns=['t', 'service', 'signal', 'value']), start, end, a, b
-            )
+            metric_frame = pd.DataFrame(metrics, columns=['t', 'service', 'signal', 'value'])
+            # Check every window's metric quality before spending the budget on traces and logs.
+            metric_windows = [prepare_metric_window(metric_frame, start-o, end-o, a, b) for o in offsets]
             spans = list(reference['spans']) if reference is not None else []
             logs = list(reference['logs']) if reference is not None else []
             for lo, hi in intervals:
                 spans.extend(self.spans(get, item['namespace'], lo, hi, item.get('httpEntryService')))
                 logs.extend(self.logs(get, item['namespace'], lo, hi))
-        return finish_window(
-            metric_window,
-            pd.DataFrame(spans, columns=['t','dur_s','service','parent_service','parent_dur_s','err','parent_err']),
-            pd.DataFrame(logs, columns=['t','service','err']),
-            self.models.rank_features, self.models.det_features
-        )
+        span_frame = pd.DataFrame(spans, columns=['t','dur_s','service','parent_service','parent_dur_s','err','parent_err'])
+        log_frame = pd.DataFrame(logs, columns=['t','service','err'])
+        return [finish_window(mw, span_frame, log_frame, self.models.rank_features, self.models.det_features,
+                              **({'return_edges': True} if return_edges else {}))
+                for mw in metric_windows]
 
     @staticmethod
     def expressions(ns):

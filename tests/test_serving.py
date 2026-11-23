@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
 import unittest
@@ -80,7 +81,7 @@ class ServingTests(unittest.TestCase):
             path.write_text(json.dumps(bundle))
             result=self.client.post('/v1/analyses',json=r).json()
             self.assertEqual(result['decision'],'ABSTAIN');self.assertIsInstance(result['score'],float)
-            self.assertEqual(result['abstainReason'],'CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED')
+            self.assertEqual(result['abstainReason'],'PREVIOUS_WINDOW_UNAVAILABLE')
             bundle['namespace']='other';path.write_text(json.dumps(bundle))
             self.assertEqual(self.client.post('/v1/analyses',json=r).status_code,422)
         finally:
@@ -95,12 +96,81 @@ class ServingTests(unittest.TestCase):
             with patch.dict('os.environ',{'SENTRIX_TELEMETRY_CONFIG':str(config)}):
                 with TestClient(create_app(MODEL_DIR)) as client:
                     self.assertEqual(client.get('/health').json()['onlineFeatureStatus'],'QUERY_CONFIGURED')
-                    with patch('telemetry.Telemetry.prepare',side_effect=FeatureUnavailable('TRACE_SEARCH_INCOMPLETE')):
+                    with patch('telemetry.Telemetry.prepare_windows',side_effect=FeatureUnavailable('TRACE_SEARCH_INCOMPLETE')):
                         response=client.post('/v1/analyses',json=self.request())
                     self.assertEqual(response.status_code,200)
                     self.assertEqual(response.json()['decision'],'ABSTAIN')
                     self.assertEqual(response.json()['abstainReason'],'TRACE_SEARCH_INCOMPLETE')
                     self.assertIsNone(response.json()['score'])
+
+    def write_pair(self, request, features_prev, features_cur):
+        folder=Path(self.files.name)/'1';folder.mkdir(exist_ok=True)
+        paths=[]
+        for offset,features in ((10,features_prev),(0,features_cur)):
+            start=datetime.fromisoformat(request['windowStart'].replace('Z','+00:00'))-timedelta(seconds=offset)
+            end=start+timedelta(seconds=30)
+            path=folder/f'{int(end.timestamp())}.json'
+            path.write_text(json.dumps({'namespace':request['namespace'],'windowStart':start.isoformat().replace('+00:00','Z'),
+                                        'windowEnd':end.isoformat().replace('+00:00','Z'),'features':features}))
+            paths.append(path)
+        return paths
+
+    def calibrated_client(self, threshold, sha=None):
+        folder=tempfile.mkdtemp()
+        path=Path(folder)/'calibration.json'
+        sha=sha or json.loads((MODEL_DIR/'frozen.json').read_text())['detection']['model_sha256']
+        path.write_text(json.dumps({'threshold':threshold,'quantile':0.95,'detector_sha256':sha}))
+        return TestClient(create_app(MODEL_DIR,self.files.name,path))
+
+    def features_with_edges(self):
+        f=self.features()
+        f['edges']=[{'source':'frontend','target':'checkoutservice','calls':40.0,'err':0.0,'p90':0.2,'base_p90':0.02,'base_err':0.0},
+                    {'source':'checkoutservice','target':'paymentservice','calls':40.0,'err':0.0,'p90':0.01,'base_p90':0.01,'base_err':0.0}]
+        return f
+
+    def test_uncalibrated_pair_abstains_with_score(self):
+        r=self.request();paths=self.write_pair(r,self.features(),self.features())
+        try:
+            result=self.client.post('/v1/analyses',json=r).json()
+            self.assertEqual((result['decision'],result['abstainReason']),('ABSTAIN','CALIBRATION_REQUIRED'))
+            self.assertIsInstance(result['score'],float);self.assertEqual(result['candidates'],[])
+        finally:
+            for p in paths:p.unlink(missing_ok=True)
+
+    def test_two_windows_above_threshold_give_anomaly_candidates_in_contract_shape(self):
+        r=self.request();paths=self.write_pair(r,self.features_with_edges(),self.features_with_edges())
+        try:
+            with self.calibrated_client(1e-12) as client:
+                self.assertEqual(client.get('/health').json()['automaticDetection'],'CALIBRATED_TWO_WINDOW')
+                result=client.post('/v1/analyses',json=r).json()
+            self.assertEqual(result['decision'],'ANOMALY');self.assertIsNone(result['abstainReason'])
+            c=result['candidates']
+            self.assertEqual([x['rank'] for x in c],list(range(1,len(c)+1)))
+            self.assertLessEqual(len(c),20)
+            nodes=[x for x in c if x['kind']=='NODE'];edges=[x for x in c if x['kind']=='EDGE']
+            self.assertEqual(len(nodes),2)              # only two services in the synthetic bundle
+            self.assertTrue(all(x['service'] and x['source'] is None and x['target'] is None for x in nodes))
+            self.assertTrue(all(x['service'] is None and x['source']!=x['target'] for x in edges))
+            self.assertEqual(edges[0]['source'],'frontend')
+            self.assertIn('20 ms → 200 ms',edges[0]['evidence'][0])
+            self.assertTrue(all(isinstance(x['faultType'],str) and x['faultType'] and isinstance(x['evidence'],list) for x in c))
+        finally:
+            for p in paths:p.unlink(missing_ok=True)
+
+    def test_one_window_below_threshold_is_normal_without_candidates(self):
+        r=self.request();paths=self.write_pair(r,self.features(),self.features())
+        try:
+            with self.calibrated_client(0.999999) as client:
+                result=client.post('/v1/analyses',json=r).json()
+            self.assertEqual((result['decision'],result['abstainReason'],result['candidates']),('NORMAL',None,[]))
+            self.assertIsInstance(result['score'],float)
+        finally:
+            for p in paths:p.unlink(missing_ok=True)
+
+    def test_calibration_for_another_detector_rejected(self):
+        with self.assertRaises(ValueError):
+            with self.calibrated_client(0.5,sha='0'*64):
+                pass
 
     def test_modified_artifact_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

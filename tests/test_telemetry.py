@@ -43,6 +43,18 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(len(prom),12)
         self.assertTrue(all('namespace="sentrix"' in r.url.params['query'] for r in prom))
         self.assertTrue(all(r.url.params['step']=='5' for r in prom))
+    def test_two_windows_read_stores_once_and_match_single_window(self):
+        request=self.request.model_copy(update={'windowStart':datetime(1970,1,1,0,21,50,tzinfo=timezone.utc),'windowEnd':datetime(1970,1,1,0,22,20,tzinfo=timezone.utc)})
+        source=Telemetry(self.config,models,httpx.MockTransport(self.handler))
+        previous,current=source.prepare_windows(request,(10,0),return_edges=True)
+        single=Telemetry(self.config,models,httpx.MockTransport(self.handler)).prepare(request)
+        with self.assertRaisesRegex(FeatureUnavailable,'BASELINE_OVERLAPS_ANALYSIS'):
+            source.prepare_windows(self.request,(10,0))
+        self.assertEqual({k:v for k,v in current.items() if k!='edges'},single)
+        self.assertIn('edges',previous);self.assertEqual(set(previous['detection']),set(models.det_features))
+        prom=[r for r in self.responses if r.url.host=='prom']
+        self.assertEqual(len(prom),24)              # 12 queries per Telemetry: baseline + one target range
+        self.assertTrue(any(r.url.params['start']=='1300' for r in prom))
     def test_reference_file_fetches_only_the_live_target_and_rejects_future_rows(self):
         source = Telemetry(self.config, models, httpx.MockTransport(self.handler))
         reference = source.capture_reference(1)

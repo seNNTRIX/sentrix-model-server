@@ -69,6 +69,14 @@ class FrozenModels:
         self.det_features = self.manifest['detection']['features']
         if self.ranker['features'] != self.rank_features or self.detector.feature_name() != self.det_features:
             raise ValueError('Model feature order mismatch')
+        self.calibration = None
+
+    def load_calibration(self, path):
+        """Operating threshold from calibrate.py; it must belong to this exact detector file."""
+        data = json.loads(Path(path).read_text())
+        if data.get('detector_sha256') != self.manifest['detection']['model_sha256'] or not 0 < float(data['threshold']) < 1:
+            raise ValueError('Calibration does not match the frozen detector')
+        self.calibration = data
 
     def score(self, data):
         if set(data.detection) != set(self.det_features) or any(set(row) != set(self.rank_features) for row in data.nodes.values()):
@@ -85,15 +93,35 @@ class FrozenModels:
         ordered = sorted(zip(services, probability), key=lambda x: (-x[1],x[0]))
         if not math.isfinite(score) or not all(math.isfinite(float(p)) for _,p in ordered):
             raise HTTPException(503, 'Non-finite inference output')
+        threshold = self.calibration['threshold'] if self.calibration else None
         return {'modelVersion': MODEL_VERSION, 'featureSchemaVersion': FEATURE_VERSION, 'detectionScore':score,
                 'nodes':[{'rank':i+1,'service':s,'score':float(p)} for i,(s,p) in enumerate(ordered)],
-                'decision':'UNDETERMINED', 'reason':'CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED'}
+                'threshold': threshold, 'aboveThreshold': None if threshold is None else score > threshold,
+                'decision':'UNDETERMINED',
+                'reason':'CONSECUTIVE_WINDOWS_REQUIRED' if threshold is not None else 'CALIBRATION_AND_CONSECUTIVE_WINDOWS_REQUIRED'}
+
+    def decide(self, bundles):
+        """bundles: feature bundles of [previous, current] window (10 s apart). Frozen alarm rule: both windows
+        above the calibrated threshold -> ANOMALY with candidates, otherwise NORMAL."""
+        from rca import candidates
+        outputs = [self.score(FeatureInput.model_validate({k: v for k, v in b.items() if k != 'edges'})) for b in bundles]
+        current = outputs[-1]['detectionScore']
+        if self.calibration is None:
+            return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'CALIBRATION_REQUIRED'}
+        threshold = self.calibration['threshold']
+        if not all(o['detectionScore'] > threshold for o in outputs):
+            return {'decision': 'NORMAL', 'score': current, 'candidates': [], 'abstainReason': None}
+        windows = [{'probs': {n['service']: n['score'] for n in o['nodes']}, 'features': b} for o, b in zip(outputs, bundles)]
+        return {'decision': 'ANOMALY', 'score': current, 'candidates': candidates(windows), 'abstainReason': None}
 
 
-def create_app(model_dir=None, feature_dir=None):
+def create_app(model_dir=None, feature_dir=None, calibration_file=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.models = FrozenModels(model_dir or os.environ.get('SENTRIX_MODEL_DIR', '../sentrix-ml/experiments/20261028-re2ob-v2-freeze'))
+        calibration = calibration_file or os.environ.get('SENTRIX_CALIBRATION_FILE')
+        if calibration:
+            app.state.models.load_calibration(calibration)
         app.state.telemetry = None
         config = os.environ.get('SENTRIX_TELEMETRY_CONFIG')
         if config:
@@ -104,18 +132,36 @@ def create_app(model_dir=None, feature_dir=None):
 
     @app.get('/health')
     def health():
+        m=app.state.models
         return {'status':'UP','modelStatus':'READY','modelVersion':MODEL_VERSION,'featureSchemaVersion':FEATURE_VERSION,
-                'onlineFeatureStatus':'QUERY_CONFIGURED' if app.state.telemetry else 'FILE_INPUT_ONLY','automaticDetection':'NOT_CONFIGURED'}
+                'onlineFeatureStatus':'QUERY_CONFIGURED' if app.state.telemetry else 'FILE_INPUT_ONLY',
+                'automaticDetection':'CALIBRATED_TWO_WINDOW' if m.calibration else 'NOT_CONFIGURED',
+                'threshold':m.calibration['threshold'] if m.calibration else None}
 
     @app.get('/v1/schema')
     def schema():
         m=app.state.models
         return {'modelVersion':MODEL_VERSION,'featureSchemaVersion':FEATURE_VERSION,'detection':m.det_features,'ranking':m.rank_features,
-                'rankingMissingValue':m.ranker['nan_fill'],'decisionPolicy':'calibration threshold and two consecutive windows required'}
+                'rankingMissingValue':m.ranker['nan_fill'],'decisionPolicy':'calibration threshold and two consecutive windows required',
+                'threshold':m.calibration['threshold'] if m.calibration else None}
 
     @app.post('/v1/score')
     def score(data: FeatureInput):
         return app.state.models.score(data)
+
+    def read_bundle(root, request, offset):
+        """Feature file of window [start-offset, end-offset). File names come only from validated IDs and UTC times."""
+        start=request.windowStart.timestamp()-offset
+        end=request.windowEnd.timestamp()-offset
+        path=Path(root)/str(request.environmentId)/(str(int(end))+'.json')
+        with path.open('rb') as stream:
+            content=stream.read(1024*1024+1)
+        if len(content)>1024*1024:
+            raise ValueError('Feature bundle exceeds limit')
+        bundle=json.loads(content)
+        if bundle['namespace'] != request.namespace or datetime.fromisoformat(bundle['windowStart'].replace('Z','+00:00')).timestamp() != start or datetime.fromisoformat(bundle['windowEnd'].replace('Z','+00:00')).timestamp() != end:
+            raise ValueError('Feature bundle identity mismatch')
+        return bundle['features']
 
     @app.post('/v1/analyses')
     def analyse(request: Request):
@@ -123,35 +169,38 @@ def create_app(model_dir=None, feature_dir=None):
             raise HTTPException(409,'Model or feature version mismatch')
         result=request.model_dump(mode='json')
         result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason='FEATURE_INPUT_UNAVAILABLE')
+        models=app.state.models
         root=feature_dir or os.environ.get('SENTRIX_FEATURE_DIR')
         if not root:
             if app.state.telemetry:
                 from sentrix_features import FeatureUnavailable
                 try:
-                    features=app.state.telemetry.prepare(request)
-                    output=app.state.models.score(FeatureInput.model_validate(features))
-                    result.update(score=output['detectionScore'],abstainReason=output['reason'])
-                    logging.getLogger('uvicorn.error').info('Inference job=%s end=%s score=%s', request.jobId, request.windowEnd.isoformat(), result['score'])
+                    bundles=app.state.telemetry.prepare_windows(request,(10,0),return_edges=True)
+                    result.update(models.decide(bundles))
+                    logging.getLogger('uvicorn.error').info('Inference job=%s end=%s score=%s decision=%s', request.jobId, request.windowEnd.isoformat(), result['score'], result['decision'])
                 except FeatureUnavailable as failure:
-                    result['abstainReason']=str(failure)
+                    result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason=str(failure))
                 except (ValueError,KeyError,TypeError,AttributeError,IndexError,OverflowError,HTTPException):
-                    result['abstainReason']='INVALID_TELEMETRY_RESPONSE'
+                    result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason='INVALID_TELEMETRY_RESPONSE')
             return result
-        # File names are derived solely from validated numeric IDs and UTC times.
-        path=Path(root)/str(request.environmentId)/(str(int(request.windowEnd.timestamp()))+'.json')
         try:
-            with path.open('rb') as stream:
-                content=stream.read(1024*1024+1)
-            if len(content)>1024*1024:
-                raise ValueError('Feature bundle exceeds limit')
-            bundle=json.loads(content)
-            if bundle['namespace'] != request.namespace or datetime.fromisoformat(bundle['windowStart'].replace('Z','+00:00')) != request.windowStart or datetime.fromisoformat(bundle['windowEnd'].replace('Z','+00:00')) != request.windowEnd:
-                raise ValueError('Feature bundle identity mismatch')
-            output=app.state.models.score(FeatureInput.model_validate(bundle['features']))
-            result.update(score=output['detectionScore'],abstainReason=output['reason'])
-            # A raw score does not establish the calibrated, consecutive-window alarm policy.
-            return result
+            current=read_bundle(root,request,0)
         except FileNotFoundError:
+            return result
+        except (ValueError,KeyError,TypeError):
+            raise HTTPException(422,'Invalid feature bundle')
+        try:
+            previous=read_bundle(root,request,10)
+        except FileNotFoundError:
+            previous=None
+        except (ValueError,KeyError,TypeError):
+            raise HTTPException(422,'Invalid feature bundle')
+        try:
+            if previous is None:
+                output=models.score(FeatureInput.model_validate({k:v for k,v in current.items() if k!='edges'}))
+                result.update(score=output['detectionScore'],abstainReason='PREVIOUS_WINDOW_UNAVAILABLE')
+                return result
+            result.update(models.decide([previous,current]))
             return result
         except (ValueError,KeyError,TypeError,HTTPException):
             raise HTTPException(422,'Invalid feature bundle')

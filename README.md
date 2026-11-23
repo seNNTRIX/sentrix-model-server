@@ -24,7 +24,7 @@ python3.11 -m venv .venv
 | GET /health | 실제 모델 로드 상태·버전과 온라인 기능 범위 |
 | GET /v1/schema | 실제 모델에 필요한 순서 있는 ranking 18개·detection 58개 이름 |
 | POST /v1/score | 계산 완료한 특징값으로 실제 두 모델 추론. 점수와 서비스 후보 반환 |
-| POST /v1/analyses | Java 작업 계약 수신. 준비된 입력/경보 기준이 없으면 ABSTAIN |
+| POST /v1/analyses | Java 작업 계약 수신. 요청 구간과 10초 앞 구간 두 개를 계산해 경보 기준(2개 연속 초과)으로 ANOMALY/NORMAL 판정, ANOMALY면 원인 후보(서비스·호출 경로)와 근거 반환. 입력·기준값이 없으면 ABSTAIN |
 
 ## 입력과 출력 범위
 
@@ -125,3 +125,51 @@ export SENTRIX_TELEMETRY_CONFIG=/absolute/path/telemetry.json
 - query 오류·부족한 표본·미확인 기준선은 구체적 사유의 ABSTAIN이다. Java는 이 응답을 저장한다.
 
 단위·계약 테스트는 실제 온라인 데이터의 RCA 정확도 평가를 대체하지 않는다.
+
+
+## 경보 판정과 원인 후보 (2026-11-23 추가)
+
+### 1. 경보 기준값 만들기 (한 번)
+
+고정 문서(sentrix-ml `docs/METHOD-FREEZE.md` 6.3) 규칙: **학습 데이터 정상 구간 점수의 95번째 백분위**를 문턱으로 두고,
+**문턱을 넘는 30초 구간이 2개 연속(10초 간격)**이면 경보다. 고정 v2 탐지기는 RE2-OB로 학습했으므로 RE2-OB 탐지 표로 계산한다.
+
+```sh
+.venv/bin/python calibrate.py /path/to/re2ob-v0/detection.parquet /path/to/calibration.json
+```
+
+`calibration.json`에는 문턱, 탐지기 sha256, 입력 표 sha256, 정상 구간 점수 요약이 기록된다.
+서버는 탐지기 sha256이 다르면 기동을 거부한다.
+
+### 2. 서버 실행
+
+```sh
+export SENTRIX_CALIBRATION_FILE=/path/to/calibration.json
+export SENTRIX_TELEMETRY_CONFIG=/path/to/telemetry.json
+.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+`GET /health`의 `automaticDetection`이 `CALIBRATED_TWO_WINDOW`이면 판정이 켜진 것이다.
+
+### 3. 판정
+
+| 상황 | decision | candidates | abstainReason |
+|---|---|---|---|
+| 기준값 파일 없음 | ABSTAIN | [] | CALIBRATION_REQUIRED (점수는 반환) |
+| 입력·조회 문제 | ABSTAIN | [] | 기존 사유 (INSUFFICIENT_METRIC_SAMPLES 등) |
+| 두 구간 중 하나라도 문턱 이하 | NORMAL | [] | null |
+| 두 구간 모두 문턱 초과 | ANOMALY | 원인 후보 | null |
+
+- 온라인 조회는 `[start−10, end)`를 한 번만 읽고 두 구간 특징을 만든다. 정상 기준 구간은 앞 구간 시작(start−10) 이전에 끝나야 한다.
+- 파일 입력은 `<windowEnd>.json`과 `<windowEnd−10>.json`이 모두 있어야 판정한다. 앞 구간 파일이 없으면 `PREVIOUS_WINDOW_UNAVAILABLE`.
+
+### 4. 원인 후보 (`rca.py`)
+
+| kind | 점수 | 근거 |
+|---|---|---|
+| NODE (상위 3) | 고정 RF 원인 확률의 두 구간 평균 (오프라인 case 점수와 같은 평균 방식) | 그 서비스의 평소 대비 변화가 큰 특징 3개를 문장으로 |
+| EDGE (상위 2) | 고정 통계 호출 경로 점수(sentrix-ml `evaluation/edge_rank.py`)의 두 구간 평균 | 호출 지연 p90·오류율의 평소 → 현재, 호출 수 |
+
+- 모델은 장애 유형을 분류하지 않는다(METHOD-FREEZE-v2). `faultType`은 후보 범주(서비스 내부 / 호출 경로)만 적는다.
+- 표시 순서(평가되지 않은 화면 규칙): 가장 강한 호출 경로가 뚜렷하게 변했고(p90 1.5배 이상 또는 오류율 +5%p) 받는 서비스 자체 처리 시간은 변하지 않았으면 호출 경로 후보를 먼저, 아니면 서비스 후보를 먼저 둔다.
+- 실시간 30초 구간 판정이며, 오프라인 평가(장애 후 60~300초 평균)와 같은 성능을 보장하지 않는다.
