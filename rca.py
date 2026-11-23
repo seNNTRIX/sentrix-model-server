@@ -15,6 +15,7 @@ import math
 import numpy as np
 import pandas as pd
 from sentrix_features.frozen.compute import EPS_LAT
+from operational import delayed
 
 N_NODE, N_EDGE = 3, 2
 STRONG_LR = math.log(1.5)
@@ -75,12 +76,15 @@ def edge_window_scores(edges):
 
 def edge_evidence(d):
     lines = []
+    if d.get('p99') is not None and math.isfinite(d['p99']):
+        lines.append(f"호출 지연 p99 {d['base_p99']*1000:.1f} → {d['p99']*1000:.1f} ms, "
+                     f"수신 처리 외 시간 p99 {d['base_outside_p99']*1000:.1f} → {d['outside_p99']*1000:.1f} ms")
     if d.get('p90') is not None and d.get('base_p90') is not None:
         lines.append(f"호출 지연 p90 {d['base_p90']*1000:.0f} ms → {d['p90']*1000:.0f} ms")
     if d.get('err') is not None and d.get('base_err') is not None:
         lines.append(f"호출 오류율 {d['base_err']*100:.1f}% → {d['err']*100:.1f}%")
     if d.get('calls') is not None:
-        lines.append(f"현재 30초 구간 호출 {int(d['calls'])}건")
+        lines.append(f"현재 30초 구간 호출 {round(30*d['calls'])}건")
     return lines or ['호출 통계 변화로 산출']
 
 
@@ -100,15 +104,23 @@ def candidates(windows):
     s_cur, detail = edge_window_scores(cur['features'].get('edges', []))
     keys = sorted(set(s_prev) & set(s_cur))
     edge_score = {k: (s_prev[k] + s_cur[k]) / 2 for k in keys}
-    edges = sorted(edge_score.items(), key=lambda x: (-x[1], x[0]))[:N_EDGE]
+    # Promote a measured path individually. Other edges retain the original node/edge order.
+    tail_delta = {k: detail[k]['outside_p99'] - detail[k]['base_outside_p99'] for k in keys
+                  if delayed(detail[k].get('outside_p99'), detail[k].get('base_outside_p99'))
+                  and cur['features']['nodes'].get(k[1], {}).get('f_ct_in_p90_lr') is not None
+                  and cur['features']['nodes'][k[1]]['f_ct_in_p90_lr'] < STRONG_LR}
+    legacy_edges = sorted(edge_score.items(), key=lambda x: (-x[1], x[0]))[:N_EDGE]
+    edges = (sorted(edge_score.items(), key=lambda x: (-tail_delta.get(x[0], 0), -x[1], x[0]))[:N_EDGE]
+             if tail_delta else legacy_edges)
     edge_items = [{'kind': 'EDGE', 'service': None, 'source': k[0], 'target': k[1], 'faultType': EDGE_TYPE,
                    'score': float(p), 'evidence': edge_evidence(detail[k])} for k, p in edges]
 
     edge_first = False
-    if edges:
-        d = detail[edges[0][0]]
+    if legacy_edges:
+        d = detail[legacy_edges[0][0]]
         strong = (d['lr_abs'] >= STRONG_LR) or (np.isfinite(d['err_d']) and d['err_d'] >= STRONG_ERR)
-        callee = cur['features']['nodes'].get(edges[0][0][1], {}).get('f_ct_in_p90_lr')
+        callee = cur['features']['nodes'].get(legacy_edges[0][0][1], {}).get('f_ct_in_p90_lr')
         edge_first = bool(strong and callee is not None and callee < STRONG_LR)
     items = edge_items + node_items if edge_first else node_items + edge_items
+    items.sort(key=lambda item: (item['source'], item['target']) not in tail_delta)
     return [{'rank': i + 1, **item} for i, item in enumerate(items)]

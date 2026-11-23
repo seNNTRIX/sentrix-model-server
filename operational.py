@@ -49,8 +49,10 @@ def entry_baseline(entry, start, end):
 
 
 def edge_p99(calls, keys):
-    groups = calls.groupby(keys).parent_dur_s
-    return groups.quantile(.99)[groups.count() >= 100]
+    # Pair caller and callee durations before computing the percentile.
+    samples = calls.assign(outside_s=(calls.parent_dur_s - calls.dur_s).clip(lower=0))
+    groups = samples.groupby(keys)
+    return groups[['parent_dur_s', 'outside_s']].quantile(.99)[groups.size() >= 100]
 
 
 def tail_reference(calls, start, end):
@@ -60,12 +62,17 @@ def tail_reference(calls, start, end):
     bins = ((baseline.t - start) // 30).rename('bin')
     estimates = edge_p99(baseline, ['parent_service', 'service', bins])
     by_edge = estimates.groupby(level=['parent_service', 'service'])
-    return by_edge.median()[by_edge.count() >= 4]
+    return by_edge.median()[by_edge.size() >= 4].to_dict('index')
 
 
-def has_tail_delay(calls, reference, start, end):
+def call_tails(calls, reference, start, end):
     current = calls[calls.t.between(start, end, inclusive='left')]
-    if current.empty or not len(reference):
-        return False
-    estimates = edge_p99(current, ['parent_service', 'service'])
-    return any(delayed(value, reference.get(edge)) for edge, value in estimates.items())
+    if current.empty or not reference:
+        return {}
+    result = {}
+    for edge, row in edge_p99(current, ['parent_service', 'service']).iterrows():
+        base = reference.get(edge)
+        if base and delayed(row.parent_dur_s, base['parent_dur_s']):
+            result[edge] = dict(p99=row.parent_dur_s, base_p99=base['parent_dur_s'],
+                                outside_p99=row.outside_s, base_outside_p99=base['outside_s'])
+    return result

@@ -128,6 +128,23 @@ class ServingTests(unittest.TestCase):
                     {'source':'checkoutservice','target':'paymentservice','calls':40.0,'err':0.0,'p90':0.01,'base_p90':0.01,'base_err':0.0}]
         return f
 
+    def test_only_tail_outside_the_callee_can_promote_an_individual_edge(self):
+        from rca import candidates
+        bundle = self.features_with_edges()
+        for edge in bundle['edges']:
+            edge['p90'] = edge['base_p90']
+        windows = [{'features': bundle, 'probs': {'frontend': .8, 'checkoutservice': .2}}] * 2
+        original = candidates(windows)
+        edge = bundle['edges'][0]
+        edge.update(p99=.2, base_p99=.002, outside_p99=.002, base_outside_p99=.001)
+        self.assertEqual([c['kind'] for c in candidates(windows)], [c['kind'] for c in original])
+        edge['outside_p99'] = .16
+        promoted = candidates(windows)
+        self.assertEqual([c['kind'] for c in promoted[:3]], ['EDGE', 'NODE', 'NODE'])
+        self.assertIn('p99', promoted[0]['evidence'][0])
+        bundle['nodes']['checkoutservice']['f_ct_in_p90_lr'] = 1.
+        self.assertEqual(candidates(windows)[0]['kind'], 'NODE')
+
     def test_live_policy_keeps_raw_score_and_cannot_resolve_missing_data(self):
         pair = [self.features_with_edges(), self.features_with_edges()]
         with self.calibrated_client(1e-12) as client:

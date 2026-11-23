@@ -32,6 +32,9 @@ class Telemetry:
             if 'requireOperationalEvidence' in item and (type(item['requireOperationalEvidence']) is not bool
                     or (item['requireOperationalEvidence'] and not item.get('httpEntryService'))):
                 raise ValueError('Live alert confirmation needs an HTTP entry service')
+            if 'rankCallTails' in item and (type(item['rankCallTails']) is not bool
+                    or (item['rankCallTails'] and not item.get('requireOperationalEvidence'))):
+                raise ValueError('Tail ranking needs live operational evidence')
             for name in ('prometheus','tempo','loki'):
                 u=urlsplit(item[name])
                 if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.query or u.fragment or '..' in u.path:
@@ -168,7 +171,7 @@ class Telemetry:
         bundles = [finish_window(mw, span_frame, log_frame, self.models.rank_features, self.models.det_features,
                                  return_edges=return_edges) for mw in metric_windows]
         if return_edges and item.get('requireOperationalEvidence'):
-            from operational import entry_baseline, has_tail_delay, symptom, tail_reference
+            from operational import call_tails, entry_baseline, symptom, tail_reference
             entry = span_frame[(span_frame.service == item['httpEntryService']) & span_frame.parent_service.isna()]
             baseline = entry_baseline(entry, a, b)
             calls = span_frame[span_frame.parent_service.notna() & (span_frame.parent_service != span_frame.service)
@@ -176,7 +179,11 @@ class Telemetry:
             reference_p99 = tail_reference(calls, a, b)
             for bundle, (windows, stats), offset in zip(bundles, metric_windows, offsets):
                 evidence = symptom(entry, baseline, start-offset, end-offset, (len(windows)-1, stats), bundle['edges'])
-                if not evidence and has_tail_delay(calls, reference_p99, start-offset, end-offset):
+                tails = call_tails(calls, reference_p99, start-offset, end-offset)
+                if item.get('rankCallTails') and evidence != 'resource_pressure':
+                    for edge in bundle['edges']:
+                        edge.update(tails.get((edge['source'], edge['target']), {}))
+                if not evidence and tails:
                     evidence = 'call_tail_latency'
                 bundle['operationalSymptom'] = evidence
         return bundles
