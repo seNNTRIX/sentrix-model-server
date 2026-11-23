@@ -3,6 +3,29 @@
 > **표기: "저장된 실험 재생"** — 실시간 수집이 아니다. linux-v1 실험(2026-10)에서 기록한 원본 지표·trace·로그로
 > 실시간 서버와 같은 특징 코드를 미리 계산해 둔 파일을 모델 서버가 읽는다. 판정·원인 후보 계산은 실제 서버 코드 그대로다.
 
+## 실시간 시연 (로컬 k3d, Windows WSL2 / Mac)
+
+> **표기: "실시간 수집 · 시연용 환경 보정 문턱"** — 로컬 클러스터에서 지금 수집되는 지표·trace·로그로 판정한다.
+> 모델은 B 방식 fold 2 모델(`demo/model-b-fold2`) 그대로다. 학습 환경과 다른 클러스터는 평소 상태부터 점수가 달라서,
+> 문턱만 **그 클러스터의 정상 구간**으로 다시 정한다(`demo/calibrate_live.py`, 95번째 백분위 · 2개 연속 규칙은 같음).
+> 이 문턱은 사후·시연용이며 보고하는 결과가 아니다.
+
+순서 (부하는 계속 켜 둔다. 장애는 마지막 단계에서만 넣는다):
+
+| 단계 | 시간 | 할 일 |
+|---|---|---|
+| 1 | 3분 | 부하 시작 후 안정화 대기 |
+| 2 | 10분 | **정상 기준 구간**: `telemetry.json`의 `baselineStart/End`(5~10분)로 승인(`baselineApproved: true`) → `prepare_baseline.py telemetry.json 1 baseline.json` → `baselineFile` 지정 |
+| 3 | 10분 | **문턱 구간**: 기준 구간이 끝난 뒤의 정상 10분. 끝나면 `demo/calibrate_live.py telemetry.json 1 demo/model-b-fold2 <시작Z> <끝Z> demo/calibration-live.json` (30구간 이상 계산돼야 함) |
+| 4 | – | 모델 서버 재시작: `SENTRIX_MODEL_DIR=demo/model-b-fold2`, `SENTRIX_TELEMETRY_CONFIG=telemetry.json`, `SENTRIX_CALIBRATION_FILE=demo/calibration-live.json` (`SENTRIX_FEATURE_DIR`는 설정하지 않음) |
+| 5 | – | core: `SENTRIX_ANALYSIS_MODEL_VERSION=linuxv1-b-fold2`, `SENTRIX_ANALYSIS_TIMEOUT_SECONDS=60` |
+| 6 | – | 시연: 대시보드 장애 기록 → "최근 30초 분석"(정상) → Chaos Mesh로 CPU 과부하 또는 Pod 장애 주입 → 60~90초 뒤 "최근 30초 분석"(이상 + 원인 후보) → 장애 제거 |
+
+- 노트북을 재부팅하거나 클러스터를 다시 띄우면 2~3단계를 다시 한다(약 25분). 졸전 당일 아침에 한다.
+- `telemetry.json`, `baseline.json`, `calibration-live.json`은 로컬 주소·실시간 데이터라 저장소에 올리지 않는다.
+- 결과를 보고 문턱·규칙을 바꾸지 않는다. 시간 초과나 표본 부족이면 판정 보류(ABSTAIN)가 정상 동작이다.
+  실시간이 불안정하면 위 "주 시연"(저장된 실험 재생)으로 바꾼다.
+
 ## 주 시연: B 방식 fold 2 모델 (2026-11-23)
 
 > **표기: "B 방식 fold 2 모델 · 반복 2 사례는 학습에 쓰지 않음 · 저장된 실험 재생"**
