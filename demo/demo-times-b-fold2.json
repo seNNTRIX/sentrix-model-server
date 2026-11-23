@@ -1,0 +1,65 @@
+[
+ {
+  "case_id": "lv1_linux-v1-delay-front-product-r02",
+  "fault": "network_delay",
+  "root_cause": "frontend->productcatalogservice",
+  "during": {
+   "windowEnd_unix": 1792772850,
+   "windowStart_utc": "2026-10-23 16:27:00",
+   "windowStart_kst": "2026-10-24 01:27:00",
+   "windowEnd_kst": "2026-10-24 01:27:30"
+  },
+  "before": {
+   "windowEnd_unix": 1792772730,
+   "windowStart_utc": "2026-10-23 16:25:00",
+   "windowStart_kst": "2026-10-24 01:25:00",
+   "windowEnd_kst": "2026-10-24 01:25:30"
+  }
+ },
+ {
+  "case_id": "lv1_linux-v1-pod-paymentservice-r02",
+  "fault": "pod_failure",
+  "root_cause": "paymentservice",
+  "during": {
+   "windowEnd_unix": 1793103960,
+   "windowStart_utc": "2026-10-27 12:25:30",
+   "windowStart_kst": "2026-10-27 21:25:30",
+   "windowEnd_kst": "2026-10-27 21:26:00"
+  },
+  "before": null
+ },
+ {
+  "case_id": "lv1_linux-v1-cpu-currencyservice-r02-a2",
+  "fault": "cpu_saturation",
+  "root_cause": "currencyservice",
+  "during": {
+   "windowEnd_unix": 1793164980,
+   "windowStart_utc": "2026-10-28 05:22:30",
+   "windowStart_kst": "2026-10-28 14:22:30",
+   "windowEnd_kst": "2026-10-28 14:23:00"
+  },
+  "before": {
+   "windowEnd_unix": 1793164800,
+   "windowStart_utc": "2026-10-28 05:19:30",
+   "windowStart_kst": "2026-10-28 14:19:30",
+   "windowEnd_kst": "2026-10-28 14:20:00"
+  }
+ },
+ {
+  "case_id": "lv1_linux-v1-loss-recommendation-product-r02",
+  "fault": "packet_loss",
+  "root_cause": "recommendationservice->productcatalogservice",
+  "during": {
+   "windowEnd_unix": 1793398860,
+   "windowStart_utc": "2026-10-30 22:20:30",
+   "windowStart_kst": "2026-10-31 07:20:30",
+   "windowEnd_kst": "2026-10-31 07:21:00"
+  },
+  "before": {
+   "windowEnd_unix": 1793398650,
+   "windowStart_utc": "2026-10-30 22:17:00",
+   "windowStart_kst": "2026-10-31 07:17:00",
+   "windowEnd_kst": "2026-10-31 07:17:30"
+  }
+ }
+]

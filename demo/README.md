@@ -3,6 +3,86 @@
 > **표기: "저장된 실험 재생"** — 실시간 수집이 아니다. linux-v1 실험(2026-10)에서 기록한 원본 지표·trace·로그로
 > 실시간 서버와 같은 특징 코드를 미리 계산해 둔 파일을 모델 서버가 읽는다. 판정·원인 후보 계산은 실제 서버 코드 그대로다.
 
+## 주 시연: B 방식 fold 2 모델 (2026-11-23)
+
+> **표기: "B 방식 fold 2 모델 · 반복 2 사례는 학습에 쓰지 않음 · 저장된 실험 재생"**
+> 모델은 linux-v1 평가의 주 결과(Method B)에서 반복 2를 평가할 때 쓴 모델 그대로다(학습 = RE2-OB 90 + linux-v1 반복 1·3).
+> 시연 사례 4개는 모두 반복 2 run이라 학습에 들어가지 않았다. 방법·하이퍼파라미터는 바꾸지 않았다.
+> 규칙은 결과를 보기 전에 기록했다(아래 "B fold 2 시연 계획"). 결과를 보고 규칙을 바꾸지 않았다.
+
+| 파일 | 내용 |
+|---|---|
+| `model-b-fold2/frozen.json` · `models/` | Method B fold 2 모델 (modelVersion `linuxv1-b-fold2`). RF 순위 모델(학습 64,537행, sha256 df66f070…) · LightGBM 탐지 모델(학습 17,414행, sha256 418aa26e…). wt-dataset `evaluation/export_b_fold_model.py --fold 2`로 저장, checks 3개(threshold, fold_avg5_rf18 = 0.975, saved_detector_matches) 모두 통과. scikit-learn 1.5.2 · lightgbm 4.5.0 |
+| `model-b-fold2/calibration.json` | 문턱 **0.0033313** = 그 fold 학습 정상 구간 11,081개 점수의 95번째 백분위 (B 규칙). 정상 점수 중앙값 5.6e-05 / p90 1.2e-03 / p99 1.5e-02 |
+| `demo-times-b-fold2.json` | 시연 시각 (`select_times.py … 30`, 30초 경계 windowEnd만 후보) |
+| `replay/1/` | 특징 파일 150개 = 기존 115 + (c) currencyservice-r02-a2 35 (기준 구간 `[run_start+150 올림, E0−30)` = 300초, 누락 13구간 모두 `INSUFFICIENT_METRIC_SAMPLES`) |
+
+### 사례와 결과 (문턱 0.0033313, 대시보드 입력 시각 KST, ★ = 실제 원인)
+
+입력 시각은 30초 경계라 core가 분석하는 구간(입력 시각 ~ +30초)과 같다. "onset 기준"은 그 구간 시작 − onset.
+
+| | 장애 · 실제 원인 | case_id | 시각 | 입력할 발생 시각 (KST) | onset 기준 | decision | score | 원인 후보 상위 3 |
+|---|---|---|---|---|---|---|---|---|
+| a | network_delay · frontend→productcatalogservice | lv1_linux-v1-delay-front-product-r02 | 장애 중 | 2026-10-24 01:27:00 | +47초 | **ANOMALY** | 0.99981 | ★EDGE frontend→productcatalogservice (1.00), EDGE frontend→recommendationservice (0.81), NODE productcatalogservice (0.16) |
+| a | | | 장애 전 | 2026-10-24 01:25:00 | −73초 | NORMAL | 1.1e-04 | – |
+| b | pod_failure · paymentservice | lv1_linux-v1-pod-paymentservice-r02 | 장애 중 | 2026-10-27 21:25:30 | +33초 | **ANOMALY** | 0.99336 | EDGE frontend→checkoutservice (1.00), EDGE checkoutservice→productcatalogservice (0.83), ★NODE paymentservice (0.24) |
+| b | | | 장애 전 | 없음 | – | – | – | 규칙상 후보 없음 (onset−30 이전 30초 경계 windowEnd 중 앞 구간 파일까지 있는 구간 없음) |
+| c | cpu_saturation · currencyservice | lv1_linux-v1-cpu-currencyservice-r02-a2 | 장애 중 | 2026-10-28 14:22:30 | +93초 | **ANOMALY** | 0.99990 | EDGE frontend→currencyservice (1.00), EDGE frontend→checkoutservice (0.88), ★NODE currencyservice (0.49) |
+| c | | | 장애 전 | 2026-10-28 14:19:30 | −87초 | NORMAL | 1.6e-04 | – |
+| d | packet_loss · recommendationservice→productcatalogservice | lv1_linux-v1-loss-recommendation-product-r02 | 장애 중 | 2026-10-31 07:20:30 | +127초 | NORMAL | 2.0e-03 | 문턱 미만, 탐지되지 않은 사례 |
+| d | | | 장애 전 | 2026-10-31 07:17:00 | −83초 | NORMAL | 7.4e-05 | – |
+
+(b)(c)의 화면 순서는 서버 표시 규칙(호출 경로 변화가 뚜렷하면 경로 후보 먼저)에 따른다. (b)의 장애 전 비교는
+같은 run에서 규칙에 맞는 시각이 없어 보여 주지 않는다(규칙을 바꾸지 않음).
+
+전체 시간대 (windowEnd = 30초 경계, ceil30(onset−120) ~ floor30(removal+60); N = NORMAL, A = ANOMALY, - = 보류):
+
+| | onset 전 (windowEnd ≤ onset) | onset 후 |
+|---|---|---|
+| a | `N-N-` | `--A-A--A---N` |
+| b | `----` | `-AAAA-------` |
+| c | `-NN-` | `-A--A--AA-AN` |
+| d | `-NNN` | `-----N-N--N-` |
+
+장애 전 구간은 모두 NORMAL 또는 보류(ANOMALY 0회). (d)는 장애 중에도 ANOMALY가 없다. 보류는 그 구간이나 10초 앞 구간의
+특징 파일이 없는 경우(`FEATURE_INPUT_UNAVAILABLE` / `PREVIOUS_WINDOW_UNAVAILABLE`)다. 실시간 30초 구간 판정이며
+논문의 case 단위 평가(장애 후 60~300초 평균)와 같은 성능을 보장하지 않는다.
+
+### 실행 (주 시연)
+
+```sh
+cd sentrix-model-server
+export SENTRIX_MODEL_DIR=demo/model-b-fold2
+export SENTRIX_FEATURE_DIR=demo/replay
+export SENTRIX_CALIBRATION_FILE=demo/model-b-fold2/calibration.json
+.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+curl -s 127.0.0.1:8000/health   # modelVersion = linuxv1-b-fold2, threshold = 0.0033313...
+```
+
+core는 `SENTRIX_ANALYSIS_MODEL_VERSION=linuxv1-b-fold2`로 실행한다(요청 modelVersion이 다르면 모델 서버가 409를 준다).
+노트북 시간대는 KST여야 한다. 모델 서버의 scikit-learn·lightgbm 버전이 frozen.json과 다르면 로드를 거부한다.
+
+다시 만들 때 (wt-dataset 폴더, wt-dataset venv):
+
+```sh
+python -m evaluation.export_b_fold_model --fold 2 --re2ob data/features/re2ob-v0 --features data/features/linux-v1-v0 \
+  --results experiments/20261123-linux-v1-eval-b/results.json --out ../sentrix-model-server/demo/model-b-fold2
+cd ../sentrix-model-server
+../wt-dataset/.venv/bin/python demo/export_replay.py --dataset-repo ../wt-dataset --out demo/replay \
+  --model-dir demo/model-b-fold2 --manifest c-new.json lv1_linux-v1-cpu-currencyservice-r02-a2   # 나온 사례를 replay-cases.json에 병합
+python3 demo/select_times.py demo/replay-cases.json demo/replay/1 demo/demo-times-b-fold2.json 30 \
+  lv1_linux-v1-delay-front-product-r02,lv1_linux-v1-pod-paymentservice-r02,lv1_linux-v1-cpu-currencyservice-r02-a2,lv1_linux-v1-loss-recommendation-product-r02
+```
+
+`replay-cases.json`에는 대안 시연의 (c) cpu-recommendationservice-r03도 남아 있다(B fold 2 시연에서는 쓰지 않음, 반복 3이라 학습에 포함).
+
+---
+
+# 대안: 동결 모델 + 시연용 기준값 (`calibration-linuxv1.json`)
+
+아래는 이전 시연 구성이다. 동결 v2 모델(RE2-OB 학습)에 linux-v1 대조 run으로 사후 보정한 문턱을 쓴다. 지우지 않고 대안으로 남긴다.
+특징 파일 수(115)와 사례 표는 그 당시 기준이다.
+
 ## 구성
 
 | 파일 | 내용 |
@@ -155,6 +235,7 @@ dataset 저장소(wt-dataset) venv에서 실행한다. sentrix-features는 `pip 
 - 검증: `SENTRIX_FEATURE_DIR=demo/replay`, `SENTRIX_CALIBRATION_FILE=demo/calibration-linuxv1.json`으로 두 시각과
   전체 시간대(windowEnd onset−120 ~ removal+60)의 decision을 기록한다. 장애 전이 ANOMALY여도 그대로 보고한다.
 
+# B fold 2 시연 계획 기록
 ## B fold 2 시연 계획 (2026-11-23, 결과를 보기 전에 기록)
 
 졸업 전시 시연을 **B 방식(주 결과) fold 2 모델**로 바꾼다. 방법·하이퍼파라미터는 바꾸지 않는다.

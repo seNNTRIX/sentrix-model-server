@@ -464,6 +464,145 @@
    ]
   },
   {
+   "case_id": "lv1_linux-v1-cpu-currencyservice-r02-a2",
+   "fault": "cpu_saturation",
+   "root_cause": "currencyservice",
+   "onset": "2026-10-28T05:20:57Z",
+   "onset_unix": 1793164857.141045,
+   "removal": "2026-10-28T05:25:54Z",
+   "removal_unix": 1793165154.427339,
+   "onset_offset_s": 605.0395810604095,
+   "baseline": [
+    "2026-10-28T05:13:30Z",
+    "2026-10-28T05:18:30Z"
+   ],
+   "first_window_end": "2026-10-28T05:19:00Z",
+   "last_window_end": "2026-10-28T05:26:50Z",
+   "files_written": 35,
+   "skipped": [
+    {
+     "windowEnd": "2026-10-28T05:20:30Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "frontend": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:20:50Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "cartservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:21:40Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "recommendationservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:22:00Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "checkoutservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:22:20Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "cartservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:22:30Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "cartservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:22:40Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "paymentservice": {
+       "net_drop_pkts": 2
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:23:30Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "frontend": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:23:40Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "frontend": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:23:50Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "frontend": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:25:20Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "currencyservice": {
+       "net_drop_pkts": 3
+      },
+      "recommendationservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:25:40Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "currencyservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    },
+    {
+     "windowEnd": "2026-10-28T05:26:40Z",
+     "reason": "INSUFFICIENT_METRIC_SAMPLES",
+     "counts": {
+      "cartservice": {
+       "net_drop_pkts": 3
+      }
+     }
+    }
+   ]
+  },
+  {
    "case_id": "lv1_linux-v1-cpu-recommendationservice-r03",
    "fault": "cpu_saturation",
    "root_cause": "recommendationservice",
