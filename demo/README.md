@@ -43,6 +43,26 @@
 
 (b)는 장애 중 시각이 있어 checkoutservice run으로 교체하지 않았다.
 
+### 대시보드에 실제로 입력할 시각 (30초 정렬, 2026-11-23 추가)
+
+core의 "발생 시점 분석"은 장애 기록의 발생 시각을 UTC 30초 경계로 내림한다(`AnalysisJobs.java`:
+windowEnd = floor(occurredAt/30)·30 + 30). 그래서 위 표의 10초 단위 시각(01:25:10, 12:02:20)을 넣으면 core는
+그 시각이 속한 30초 구간을 분석한다. 아래는 그 규칙으로 실제 분석되는 구간을 동일한 서버 코드
+(`FrozenModels.decide`, 시연용 기준값)로 다시 계산한 결과다. 판정 규칙·문턱·시각 규칙은 바꾸지 않았고,
+입력 시각을 core가 분석하는 30초 경계로 맞춘 것뿐이다. 노트북 시간대는 KST여야 한다.
+
+| | 입력할 발생 시각 (KST) | core가 분석하는 구간 | decision | 원인 후보 상위 3 |
+|---|---|---|---|---|
+| a 장애 중 | 2026-10-24 01:27:00 | 01:27:00–01:27:30 (onset+77초) | ANOMALY | ★frontend→productcatalogservice, frontend→recommendationservice, recommendationservice |
+| a 장애 전 | 2026-10-24 01:25:00 | 01:25:00–01:25:30 (onset−43초) | NORMAL (5.0e-4) | – |
+| c 장애 중 | 2026-10-29 12:02:00 | 12:02:00–12:02:30 (onset+48초) | ANOMALY | recommendationservice→productcatalogservice, frontend→recommendationservice, ★recommendationservice |
+| c 장애 전 | 2026-10-29 12:00:30 | 12:00:30–12:01:00 (onset−42초) | NORMAL (3.0e-4) | – |
+| b 장애 중 | 2026-10-27 21:25:30 | 21:25:30–21:26:00 | NORMAL (3.0e-3) | 탐지되지 않은 사례 |
+| d 장애 중 | 2026-10-31 07:21:30 | 07:21:30–07:22:00 | NORMAL (0.998, 문턱 0.99968 미만) | 탐지되지 않은 사례 |
+
+같은 구간 안의 다른 시각(예: 01:27:12)은 같은 결과를 낸다. 구간 경계 바로 앞이나 파일이 없는 구간을 넣으면
+`ABSTAIN`(FEATURE_INPUT_UNAVAILABLE / PREVIOUS_WINDOW_UNAVAILABLE)이 나온다.
+
 ## 실행
 
 ```sh
