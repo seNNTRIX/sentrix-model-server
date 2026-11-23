@@ -185,3 +185,24 @@ class ServingTests(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
+
+
+class NamedModelVersionTests(unittest.TestCase):
+    """A manifest with its own model_version (demo Method B fold model) is served under that version only."""
+    def test_manifest_model_version(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copytree(MODEL_DIR/'models', Path(d)/'models')
+            manifest=json.loads((MODEL_DIR/'frozen.json').read_text()); manifest['model_version']='linuxv1-b-fold2'
+            (Path(d)/'frozen.json').write_text(json.dumps(manifest))
+            calib=Path(d)/'calibration.json'
+            calib.write_text(json.dumps({'threshold':0.5,'detector_sha256':manifest['detection']['model_sha256'],'model_version':'linuxv1-b-fold2'}))
+            with TestClient(create_app(d,d,str(calib))) as client:
+                self.assertEqual(client.get('/health').json()['modelVersion'],'linuxv1-b-fold2')
+                base=dict(contractVersion='sentrix-analysis-v1-draft',jobId=str(uuid4()),environmentId=1,namespace='sentrix',windowStart='2026-01-01T00:00:00Z',windowEnd='2026-01-01T00:00:30Z',featureSchemaVersion=FEATURE_VERSION)
+                self.assertEqual(client.post('/v1/analyses',json={**base,'modelVersion':MODEL_VERSION}).status_code,409)
+                self.assertEqual(client.post('/v1/analyses',json={**base,'modelVersion':'linuxv1-b-fold2'}).status_code,200)
+            calib.write_text(json.dumps({'threshold':0.5,'detector_sha256':manifest['detection']['model_sha256'],'model_version':'re2ob-v2-freeze'}))
+            with self.assertRaises(ValueError):
+                with TestClient(create_app(d,d,str(calib))):
+                    pass

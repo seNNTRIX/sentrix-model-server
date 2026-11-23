@@ -69,12 +69,14 @@ class FrozenModels:
         self.det_features = self.manifest['detection']['features']
         if self.ranker['features'] != self.rank_features or self.detector.feature_name() != self.det_features:
             raise ValueError('Model feature order mismatch')
+        # A manifest may name its own version (e.g. a demo model); the frozen v2 manifest has none.
+        self.model_version = self.manifest.get('model_version', MODEL_VERSION)
         self.calibration = None
 
     def load_calibration(self, path):
         """Operating threshold from calibrate.py; it must belong to this exact detector file."""
         data = json.loads(Path(path).read_text())
-        if data.get('detector_sha256') != self.manifest['detection']['model_sha256'] or not 0 < float(data['threshold']) < 1:
+        if data.get('detector_sha256') != self.manifest['detection']['model_sha256'] or data.get('model_version', self.model_version) != self.model_version or not 0 < float(data['threshold']) < 1:
             raise ValueError('Calibration does not match the frozen detector')
         self.calibration = data
 
@@ -94,7 +96,7 @@ class FrozenModels:
         if not math.isfinite(score) or not all(math.isfinite(float(p)) for _,p in ordered):
             raise HTTPException(503, 'Non-finite inference output')
         threshold = self.calibration['threshold'] if self.calibration else None
-        return {'modelVersion': MODEL_VERSION, 'featureSchemaVersion': FEATURE_VERSION, 'detectionScore':score,
+        return {'modelVersion': self.model_version, 'featureSchemaVersion': FEATURE_VERSION, 'detectionScore':score,
                 'nodes':[{'rank':i+1,'service':s,'score':float(p)} for i,(s,p) in enumerate(ordered)],
                 'threshold': threshold, 'aboveThreshold': None if threshold is None else score > threshold,
                 'decision':'UNDETERMINED',
@@ -133,7 +135,7 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
     @app.get('/health')
     def health():
         m=app.state.models
-        return {'status':'UP','modelStatus':'READY','modelVersion':MODEL_VERSION,'featureSchemaVersion':FEATURE_VERSION,
+        return {'status':'UP','modelStatus':'READY','modelVersion':m.model_version,'featureSchemaVersion':FEATURE_VERSION,
                 'onlineFeatureStatus':'QUERY_CONFIGURED' if app.state.telemetry else 'FILE_INPUT_ONLY',
                 'automaticDetection':'CALIBRATED_TWO_WINDOW' if m.calibration else 'NOT_CONFIGURED',
                 'threshold':m.calibration['threshold'] if m.calibration else None}
@@ -141,7 +143,7 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
     @app.get('/v1/schema')
     def schema():
         m=app.state.models
-        return {'modelVersion':MODEL_VERSION,'featureSchemaVersion':FEATURE_VERSION,'detection':m.det_features,'ranking':m.rank_features,
+        return {'modelVersion':m.model_version,'featureSchemaVersion':FEATURE_VERSION,'detection':m.det_features,'ranking':m.rank_features,
                 'rankingMissingValue':m.ranker['nan_fill'],'decisionPolicy':'calibration threshold and two consecutive windows required',
                 'threshold':m.calibration['threshold'] if m.calibration else None}
 
@@ -165,7 +167,7 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
 
     @app.post('/v1/analyses')
     def analyse(request: Request):
-        if request.modelVersion != MODEL_VERSION or request.featureSchemaVersion != FEATURE_VERSION:
+        if request.modelVersion != app.state.models.model_version or request.featureSchemaVersion != FEATURE_VERSION:
             raise HTTPException(409,'Model or feature version mismatch')
         result=request.model_dump(mode='json')
         result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason='FEATURE_INPUT_UNAVAILABLE')
