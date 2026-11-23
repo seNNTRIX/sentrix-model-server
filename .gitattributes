@@ -1,0 +1,4 @@
+# Model files are hash-checked by the server: never convert line endings.
+demo/**/models/** -text
+*.joblib binary
+*.parquet binary
