@@ -88,17 +88,33 @@ def edge_evidence(d):
     return lines or ['호출 통계 변화로 산출']
 
 
-def candidates(windows):
+def candidates(windows, unavailable=()):
     """windows: [previous, current], each {'probs': {service: p}, 'features': feature bundle with 'nodes' and
     optional 'edges'}. Returns contract candidates (rank, kind, service/source/target, faultType, score,
     evidence)."""
     prev, cur = windows
     services = sorted(set(prev['probs']) & set(cur['probs']))
     node_score = {s: (prev['probs'][s] + cur['probs'][s]) / 2 for s in services}
-    nodes = sorted(node_score.items(), key=lambda x: (-x[1], x[0]))[:N_NODE]
-    node_items = [{'kind': 'NODE', 'service': s, 'source': None, 'target': None, 'faultType': NODE_TYPE,
-                   'score': float(p), 'evidence': node_evidence(cur['features']['nodes'].get(s, {}))}
-                  for s, p in nodes]
+    unavailable = set(unavailable) & set(cur['features']['nodes'])
+    # A shared loss of availability alone cannot distinguish the initiating service.
+    outage = next(iter(unavailable)) if len(unavailable) == 1 else None
+    nodes = sorted(node_score, key=lambda s: (-node_score[s], s))
+    if outage is not None:
+        nodes = [outage] + [s for s in nodes if s != outage]
+    node_items = []
+    for service in nodes[:N_NODE]:
+        score = node_score.get(service)
+        evidence = node_evidence(cur['features']['nodes'][service]) if score is not None else []
+        if service in unavailable:
+            evidence.insert(0, 'Kubernetes에서 최근 30초간 목표 복제본은 1개 이상, 가용 복제본은 0개로 관측됐습니다.')
+            if len(unavailable) > 1:
+                evidence.append(f'같은 구간의 서비스 {len(unavailable)}개에서 가용 중단이 관측됐습니다.')
+        if score is None:
+            # The contract requires a numeric score. All desired replicas were unavailable.
+            score = 1.0
+            evidence.append('모델 입력 부족으로 이 후보의 점수는 목표 대비 가용 복제본 손실률(100%)을 표시합니다.')
+        node_items.append({'kind': 'NODE', 'service': service, 'source': None, 'target': None,
+                           'faultType': NODE_TYPE, 'score': float(score), 'evidence': evidence})
 
     s_prev, _ = edge_window_scores(prev['features'].get('edges', []))
     s_cur, detail = edge_window_scores(cur['features'].get('edges', []))
@@ -122,5 +138,6 @@ def candidates(windows):
         callee = cur['features']['nodes'].get(legacy_edges[0][0][1], {}).get('f_ct_in_p90_lr')
         edge_first = bool(strong and callee is not None and callee < STRONG_LR)
     items = edge_items + node_items if edge_first else node_items + edge_items
-    items.sort(key=lambda item: (item['source'], item['target']) not in tail_delta)
+    items.sort(key=lambda item: (outage is not None and item['service'] != outage,
+                                 (item['source'], item['target']) not in tail_delta))
     return [{'rank': i + 1, **item} for i, item in enumerate(items)]

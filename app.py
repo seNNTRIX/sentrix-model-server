@@ -123,7 +123,8 @@ class FrozenModels:
         """bundles: feature bundles of [previous, current] window (10 s apart). Frozen alarm rule: both windows
         above the calibrated threshold -> ANOMALY with candidates, otherwise NORMAL."""
         from rca import candidates
-        outputs = [self.score(FeatureInput.model_validate({k: v for k, v in b.items() if k != 'edges'}),
+        metadata = {'edges'} if symptoms is None else {'edges', 'unavailableDeployments'}
+        outputs = [self.score(FeatureInput.model_validate({k: v for k, v in b.items() if k not in metadata}),
                               observed_nodes_only=True) for b in bundles]
         current = outputs[-1]['detectionScore']
         if self.calibration is None:
@@ -139,13 +140,14 @@ class FrozenModels:
                 return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INCOMPLETE_NODE_COVERAGE'}
             return {'decision': 'NORMAL', 'score': current, 'candidates': [], 'abstainReason': None}
         windows = [{'probs': {n['service']: n['score'] for n in o['nodes']}, 'features': b} for o, b in zip(outputs, bundles)]
-        ranked = candidates(windows)
+        unavailable = bundles[-1].get('unavailableDeployments', ()) if symptoms is not None else ()
+        ranked = candidates(windows, unavailable)
         if not ranked:
             return {'decision': 'ABSTAIN', 'score': current, 'candidates': [], 'abstainReason': 'INCOMPLETE_NODE_COVERAGE'}
         if missing:
-            coverage = f'두 구간 모두 관측된 서비스 {len(expected) - len(missing)}/{len(expected)}개로 서비스 순위를 계산했습니다.'
+            coverage = f'두 구간 모두 관측되어 모델 점수를 계산한 서비스는 {len(expected) - len(missing)}/{len(expected)}개입니다.'
             if len(missing) == 1:
-                coverage += f' 순위에서 제외된 서비스: {next(iter(missing))}.'
+                coverage += f' 모델 입력이 불완전한 서비스: {next(iter(missing))}.'
             for item in ranked:
                 item['evidence'].append(coverage)
         return {'decision': 'ANOMALY', 'score': current, 'candidates': ranked, 'abstainReason': None}

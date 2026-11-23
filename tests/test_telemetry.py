@@ -128,6 +128,7 @@ class QueryTests(unittest.TestCase):
         with patch.object(adapter, 'unavailable_windows', return_value={0:{'recommendationservice'}}):
             result = adapter.prepare_windows(self.request,(0,),return_edges=True)[0]
             self.assertEqual(result['operationalSymptom'],'resource_pressure')
+            self.assertEqual(result['unavailableDeployments'], ['recommendationservice'])
             self.assertEqual(set(result['nodes']),set(CANDIDATES))
 
     def test_http_entry_limits_search_but_default_keeps_namespace_scope(self):

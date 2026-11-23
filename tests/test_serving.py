@@ -156,6 +156,37 @@ class ServingTests(unittest.TestCase):
         self.assertEqual(alarm['score'], normal['score'])
         self.assertEqual(unknown['abstainReason'], 'INSUFFICIENT_OPERATIONAL_COVERAGE')
 
+    def test_confirmed_single_outage_precedes_statistical_candidates_even_outside_top_three(self):
+        from rca import candidates
+        bundle = self.features_with_edges()
+        probabilities = {'frontend': .90, 'checkoutservice': .75, 'currencyservice': .70, 'paymentservice': .11}
+        bundle['nodes'].update({name: dict(bundle['nodes']['frontend']) for name in probabilities})
+        windows = [{'probs': probabilities, 'features': bundle}] * 2
+        original = candidates(windows)
+        self.assertNotIn('paymentservice', [c['service'] for c in original])
+        result = candidates(windows, ['paymentservice'])
+        self.assertEqual((result[0]['service'], result[0]['score']), ('paymentservice', .11))
+        self.assertIn('가용 복제본은 0', result[0]['evidence'][0])
+        self.assertEqual(len(result), len(original))
+        ambiguous = candidates(windows, ['checkoutservice', 'paymentservice'])
+        self.assertEqual([c['service'] for c in ambiguous], [c['service'] for c in original])
+
+    def test_only_current_workload_evidence_can_rank_a_service_with_no_rf_score(self):
+        pair = [self.features_with_edges(), self.features_with_edges()]
+        for bundle in pair:
+            bundle['nodes']['checkoutservice'] = {key: None for key in self.schema['ranking']}
+        with self.calibrated_client(1e-12) as client:
+            model = client.app.state.models
+            pair[0]['unavailableDeployments'] = ['checkoutservice']
+            recovered = model.decide(pair, ['deployment_unavailable', False])
+            self.assertNotIn('checkoutservice', [c['service'] for c in recovered['candidates']])
+            pair[-1]['unavailableDeployments'] = ['checkoutservice']
+            result = model.decide(pair, ['deployment_unavailable'] * 2)
+        cause = result['candidates'][0]
+        self.assertEqual((cause['service'], cause['score']), ('checkoutservice', 1.0))
+        self.assertTrue(any('복제본 손실률' in explanation for explanation in cause['evidence']))
+        self.assertEqual(result['score'], recovered['score'])
+
     def test_uncalibrated_pair_abstains_with_score(self):
         r=self.request();paths=self.write_pair(r,self.features(),self.features())
         try:

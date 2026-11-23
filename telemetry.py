@@ -200,6 +200,7 @@ class Telemetry:
                 if not evidence and tails:
                     evidence = 'call_tail_latency'
                 bundle['operationalSymptom'] = evidence
+                bundle['unavailableDeployments'] = sorted(unavailable.get(offset, ()))
         return bundles
 
     @staticmethod
