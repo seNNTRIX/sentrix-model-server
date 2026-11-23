@@ -168,12 +168,17 @@ class Telemetry:
         bundles = [finish_window(mw, span_frame, log_frame, self.models.rank_features, self.models.det_features,
                                  return_edges=return_edges) for mw in metric_windows]
         if return_edges and item.get('requireOperationalEvidence'):
-            from operational import entry_baseline, symptom
+            from operational import entry_baseline, has_tail_delay, symptom, tail_reference
             entry = span_frame[(span_frame.service == item['httpEntryService']) & span_frame.parent_service.isna()]
             baseline = entry_baseline(entry, a, b)
+            calls = span_frame[span_frame.parent_service.notna() & (span_frame.parent_service != span_frame.service)
+                               & span_frame.parent_dur_s.notna()]
+            reference_p99 = tail_reference(calls, a, b)
             for bundle, (windows, stats), offset in zip(bundles, metric_windows, offsets):
-                bundle['operationalSymptom'] = symptom(entry, baseline, start-offset, end-offset,
-                                                       (len(windows)-1, stats), bundle['edges'])
+                evidence = symptom(entry, baseline, start-offset, end-offset, (len(windows)-1, stats), bundle['edges'])
+                if not evidence and has_tail_delay(calls, reference_p99, start-offset, end-offset):
+                    evidence = 'call_tail_latency'
+                bundle['operationalSymptom'] = evidence
         return bundles
 
     @staticmethod

@@ -46,3 +46,26 @@ def entry_baseline(entry, start, end):
         return None
     return (median(len(w) for w in windows), median(float(w.dur_s.quantile(.9)) for w in windows),
             median(float(w.err.mean()) for w in windows))
+
+
+def edge_p99(calls, keys):
+    groups = calls.groupby(keys).parent_dur_s
+    return groups.quantile(.99)[groups.count() >= 100]
+
+
+def tail_reference(calls, start, end):
+    baseline = calls[calls.t.between(start, end, inclusive='left')]
+    if baseline.empty:
+        return {}
+    bins = ((baseline.t - start) // 30).rename('bin')
+    estimates = edge_p99(baseline, ['parent_service', 'service', bins])
+    by_edge = estimates.groupby(level=['parent_service', 'service'])
+    return by_edge.median()[by_edge.count() >= 4]
+
+
+def has_tail_delay(calls, reference, start, end):
+    current = calls[calls.t.between(start, end, inclusive='left')]
+    if current.empty or not len(reference):
+        return False
+    estimates = edge_p99(current, ['parent_service', 'service'])
+    return any(delayed(value, reference.get(edge)) for edge, value in estimates.items())
