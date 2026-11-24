@@ -186,15 +186,16 @@ Pod가 내려가 한 서비스의 특징 전체가 비어도 다른 서비스와
 정상 기준 구간(telemetry.json의 `baselineStart/End`, 판정과 같은 구간)의 문장과 비교한다. **판정·원인 후보에는 쓰지 않는다**
 (sentrix-collection R8: 로그 의미 거리를 순위 모델에 더해도 22개 사례에서 차이 없음).
 
-- 설치(선택): `pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1` 후 `pip install -r requirements-logs.txt`.
+- Linux CPU 설치는 같은 Python 버전의 준비용 가상환경에서 `pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1`과 `pip install -r requirements.txt -r requirements-logs.txt`를 차례로 실행한다.
+  운영 환경에 넣기 전에 `python minilm_snapshot.py /원하는/경로/minilm-1110a24`로 공식 파일과 체크섬을 확인하고 `SENTRIX_MINILM_PATH`를 그 경로로 지정한다. 서버는 요청 중 파일을 다운로드하지 않는다. 경로를 지정하지 않은 경우에도 지정된 리비전이 이미 로컬 Hugging Face 캐시에 있어야 한다.
   설치하지 않아도 서버는 동작하고 이 API만 `UNAVAILABLE / LOG_SEMANTICS_NOT_INSTALLED`를 준다.
 - 환경 변수: `SENTRIX_TELEMETRY_CONFIG`(필수), `SENTRIX_LOG_SEMANTICS_WARMUP=1`(시작할 때 모델과 정상 기준 지도를 미리 준비, 권장),
   `SENTRIX_MINILM_PATH`(인터넷 없는 서버에서 미리 받아 둔 모델 폴더).
 - 요청: `POST /v1/log-semantics` `{"environmentId":1,"namespace":"sentrix","windowEnd":"…Z","windowSeconds":30}`
   (windowEnd는 10초 격자, windowSeconds 30~300).
 - 응답: `status`(OK/UNAVAILABLE), `reason`, `baseline`(구간, 줄 수, 문장 수, 지도 방식), `lines`, `novel`(평소에 없던 문장 수·줄 수),
-  `services[]`(서비스별 정상/현재 초당 로그 수, `stopped`), `points[]`(서비스, 정제 문장, 줄 수, 오류 줄 수, `novel`, `distance`, `x`, `y`),
-  `baselinePoints[]`(정상 기준 문장의 지도 위치).
+  `services[]`(서비스별 정상/현재 초당 로그 수, 로그 중단 여부 `stopped`, 전체 신규 문장 수 `novelSentences`와 해당 줄 수 `novelLines`), `points[]`(서비스, 정제 문장, 줄 수, 오류 줄 수, `novel`, `distance`, `x`, `y`),
+  `baselinePoints[]`(정상 기준 문장의 지도 위치). 점은 각각 최대 400개이며 현재 창의 점이 많으면 새 문장을 먼저 보존한다. 집계는 표시 가능한 점 수와 무관하게 전체를 센다.
 - 평소에 없던 문장 = 그 서비스가 정상 기준 구간에 한 번도 남기지 않은 정제 문장. 거리 = 그 서비스 정상 문장과의 최소 코사인 거리.
 - 저장된 linux-v1 Pod 장애(paymentservice r02, 장애 100초 전까지 10분을 정상 기준)로 확인: 장애 후 30초에
   frontend `request error | failed to complete the order: … failed to charge card`가 평소에 없던 문장(거리 0.62, 72줄),

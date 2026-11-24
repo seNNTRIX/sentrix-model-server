@@ -112,6 +112,24 @@ class LogSemanticsTests(unittest.TestCase):
         finally:
             LS.LOKI_LIMIT = old
 
+    def test_service_totals_include_sentences_beyond_the_point_limit(self):
+        from unittest.mock import patch
+        start = W_END - 30
+        tel, model = self.make(
+            lines(start, W_END, 1, 'frontend', 'request started') +
+            lines(start, W_END, 3, 'frontend', 'previously unseen message') +
+            lines(start, W_END, 6, 'frontend', 'another unseen message'))
+        with patch.object(LS, 'MAX_POINTS', 1):
+            first = model.analyse(1, 'sentrix', datetime.fromtimestamp(W_END, timezone.utc), 30)
+        self.assertEqual(len(first['points']), 1)
+        self.assertTrue(first['points'][0]['novel'])
+        frontend = next(s for s in first['services'] if s['service'] == 'frontend')
+        self.assertEqual((frontend['novelSentences'], frontend['novelLines']), (2,15))
+        self.assertIn('previously unseen message', model.vectors)
+        model.analyse(1, 'sentrix', datetime.fromtimestamp(W_END + 30, timezone.utc), 30)
+        self.assertNotIn('previously unseen message', model.vectors)
+        self.assertNotIn('previously unseen message', model.baselines['1']['coords'])
+
     def test_unavailable_cases(self):
         tel, s = self.make([])
         with self.assertRaises(FeatureUnavailable):

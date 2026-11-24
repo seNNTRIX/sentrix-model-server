@@ -1,4 +1,5 @@
 # Optional: live log semantic view (/v1/log-semantics). The core model server runs without these.
-# CPU-only torch: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+# Install the CPU-only PyTorch 2.5.1 wheel first. Preserve requirements.txt versions in the serving environment.
 sentence-transformers==3.3.1
+transformers==4.48.3
 umap-learn==0.5.7

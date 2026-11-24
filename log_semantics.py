@@ -12,18 +12,19 @@ the same healthy period the detector uses). Distance = 1 - max cosine similarity
 
 extract_text / mask are copied unchanged from sentrix-collection features/log_semantic.py (R8 preprocessing).
 """
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import math
+from pathlib import Path
 import re
 import threading
 
 import numpy as np
 from sentrix_features import FeatureUnavailable
 from sentrix_features.frozen.schema import CANDIDATES
+from minilm_snapshot import MODEL_NAME, MODEL_REVISION, verify
 
-MODEL_NAME = 'sentence-transformers/all-MiniLM-L6-v2'
-MODEL_REVISION = '1110a243fdf4706b3f48f1d95db1a4f5529b4d41'
 SEED = 20261116
 LOKI_LIMIT = 5000
 MAX_POINTS = 400
@@ -90,7 +91,19 @@ def mask(text):
 class MiniLMEncoder:
     def __init__(self, path=None):
         from sentence_transformers import SentenceTransformer
-        self.model = SentenceTransformer(path or MODEL_NAME, revision=None if path else MODEL_REVISION, device='cpu')
+        from huggingface_hub import snapshot_download
+        try:
+            folder = Path(path or snapshot_download(MODEL_NAME, revision=MODEL_REVISION, local_files_only=True))
+            verify(folder)
+        except OSError:
+            raise FeatureUnavailable('LOG_MODEL_NOT_AVAILABLE') from None
+        except ValueError:
+            raise FeatureUnavailable('LOG_MODEL_INVALID') from None
+        try:
+            self.model = SentenceTransformer(str(folder), device='cpu', local_files_only=True,
+                                             model_kwargs={'use_safetensors': True})
+        except (OSError, ValueError, RuntimeError):
+            raise FeatureUnavailable('LOG_MODEL_INVALID') from None
         self.model.max_seq_length = 256
 
     def __call__(self, texts):
@@ -102,13 +115,17 @@ class Projection:
     """UMAP (cosine) fitted on baseline vectors; new vectors are placed with transform. PCA when umap is not installed."""
     def __init__(self, vectors):
         self.kind = 'pca'
+        n = len(vectors)
         try:
             import umap
-            n = len(vectors)
-            self.model = umap.UMAP(n_components=2, metric='cosine', n_neighbors=max(2, min(15, n - 1)), min_dist=0.1,
+        except ImportError:
+            umap = None
+        # A two-dimensional spectral initialization needs at least four baseline sentences.
+        if umap is not None and n >= 4:
+            self.model = umap.UMAP(n_components=2, metric='cosine', n_neighbors=min(15, n - 1), min_dist=0.1,
                                    random_state=SEED).fit(vectors)
             self.kind = 'umap'
-        except ImportError:
+        else:
             self.mean = vectors.mean(axis=0)
             _, _, vt = np.linalg.svd(vectors - self.mean, full_matrices=False)
             self.components = vt[:2]
@@ -201,9 +218,16 @@ class LogSemantics:
         cached = self.baselines.get(key)
         if cached and cached['ident'] == ident:
             return cached
+        if self.encoder is None:
+            self.encoder = self.encoder_factory()
         a, b = parse_time(item['baselineStart']), parse_time(item['baselineEnd'])
         with self.telemetry.reader(item, 'log-semantics-baseline', 240) as get:
-            rows = self.read_lines(get, item['namespace'], a, b)
+            rows = []
+            cursor = a
+            while cursor < b:
+                next_end = min(cursor + 30, b)
+                rows.extend(self.read_lines(get, item['namespace'], cursor, next_end))
+                cursor = next_end
         sent = self.sentences(rows)
         per = {}
         for svc, text, _err in sent:
@@ -222,8 +246,17 @@ class LogSemantics:
         return cached
 
     # request ------------------------------------------------------
+    @contextmanager
+    def available(self):
+        if not self.lock.acquire(blocking=False):
+            raise FeatureUnavailable('LOG_SEMANTICS_LOADING')
+        try:
+            yield
+        finally:
+            self.lock.release()
+
     def analyse(self, environment_id, namespace, window_end, seconds):
-        with self.lock:
+        with self.available():
             item = self.telemetry.config.get(str(environment_id))
             if not item or item['namespace'] != namespace:
                 raise FeatureUnavailable('TELEMETRY_ENVIRONMENT_NOT_CONFIGURED')
@@ -242,6 +275,11 @@ class LogSemantics:
                 g['errors'] += err
             keys = sorted(groups, key=lambda k: -groups[k]['count'])
             texts = [t for _, t in keys]
+            # Keep each approved map and the current window. Previously seen request text must not accumulate forever.
+            retain = set(texts).union(*(b['texts'] for b in self.baselines.values()))
+            self.vectors = {t: v for t, v in self.vectors.items() if t in retain}
+            map_texts = set(base['texts']).union(texts)
+            base['coords'] = {t: xy for t, xy in base['coords'].items() if t in map_texts}
             vec = self.encode(texts)
             new_texts = [t for t in dict.fromkeys(texts) if t not in base['coords']]
             if new_texts:
@@ -264,9 +302,12 @@ class LogSemantics:
             services = []
             for svc in sorted(set(base['lines_by_service']) | {p['service'] for p in points}):
                 b = base['lines_by_service'].get(svc, 0) / base_secs
-                c = sum(p['count'] for p in points if p['service'] == svc) / seconds
+                observed = [p for p in points if p['service'] == svc]
+                c = sum(p['count'] for p in observed) / seconds
                 services.append({'service': svc, 'baselineRate': round(b, 3), 'currentRate': round(c, 3),
-                                 'stopped': bool(b >= 0.5 and c == 0)})
+                                 'stopped': bool(b >= 0.5 and c == 0),
+                                 'novelSentences': sum(p['novel'] for p in observed),
+                                 'novelLines': sum(p['count'] for p in observed if p['novel'])})
             baseline_points = []
             for svc, d in base['per_service'].items():
                 for text, n in d.items():
@@ -274,10 +315,12 @@ class LogSemantics:
                     baseline_points.append({'service': svc, 'text': text, 'count': n,
                                             'x': round(float(xy[0]), 4), 'y': round(float(xy[1]), 4)})
             novel = [p for p in points if p['novel']]
+            # Keep novel sentences visible under the chart cap. Counts above describe the entire window.
+            display = (novel + [p for p in points if not p['novel']])[:MAX_POINTS] if len(points) > MAX_POINTS else points
             return {'status': 'OK', 'windowSeconds': seconds,
                     'baseline': {'start': base['start'], 'end': base['end'], 'lines': base['lines'],
                                  'sentences': len(base['texts']), 'projection': base['projection'].kind},
                     'lines': len(sent), 'novel': {'sentences': len(novel), 'lines': sum(p['count'] for p in novel)},
-                    'services': services, 'points': points[:MAX_POINTS],
+                    'services': services, 'points': display,
                     'baselinePoints': sorted(baseline_points, key=lambda p: -p['count'])[:MAX_POINTS],
                     'model': {'name': MODEL_NAME, 'revision': MODEL_REVISION}}

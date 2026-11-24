@@ -198,13 +198,13 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
         config = os.environ.get('SENTRIX_TELEMETRY_CONFIG')
         if config:
             from telemetry import Telemetry
+            from log_semantics import LogSemantics, MiniLMEncoder
             app.state.telemetry = Telemetry(config, app.state.models)
+            path = os.environ.get('SENTRIX_MINILM_PATH')
+            app.state.log_semantics = LogSemantics(app.state.telemetry, encoder_factory=lambda: MiniLMEncoder(path))
             if os.environ.get('SENTRIX_LOG_SEMANTICS_WARMUP') == '1':
                 # Load MiniLM and each environment's baseline map in the background so the first request is fast.
                 import threading
-                from log_semantics import LogSemantics, MiniLMEncoder
-                path = os.environ.get('SENTRIX_MINILM_PATH')
-                app.state.log_semantics = LogSemantics(app.state.telemetry, encoder_factory=lambda: MiniLMEncoder(path))
                 def warm():
                     for key in list(app.state.telemetry.config):
                         try:
@@ -248,16 +248,15 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
         if not app.state.telemetry:
             return result | {'status': 'UNAVAILABLE', 'reason': 'TELEMETRY_NOT_CONFIGURED'}
         from sentrix_features import FeatureUnavailable
-        from log_semantics import LogSemantics, MiniLMEncoder
-        if app.state.log_semantics is None:
-            path = os.environ.get('SENTRIX_MINILM_PATH')
-            app.state.log_semantics = LogSemantics(app.state.telemetry, encoder_factory=lambda: MiniLMEncoder(path))
         try:
             return result | app.state.log_semantics.analyse(request.environmentId, request.namespace, request.windowEnd, request.windowSeconds)
         except FeatureUnavailable as failure:
             return result | {'status': 'UNAVAILABLE', 'reason': str(failure)}
         except ImportError:
             return result | {'status': 'UNAVAILABLE', 'reason': 'LOG_SEMANTICS_NOT_INSTALLED'}
+        except (OSError, RuntimeError, np.linalg.LinAlgError):
+            logging.getLogger('uvicorn.error').warning('Log encoder or projection unavailable env=%s', request.environmentId)
+            return result | {'status': 'UNAVAILABLE', 'reason': 'LOG_SEMANTICS_UNAVAILABLE'}
         except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
             logging.getLogger('uvicorn.error').exception('Log semantics failed env=%s end=%s', request.environmentId, request.windowEnd.isoformat())
             return result | {'status': 'UNAVAILABLE', 'reason': 'INVALID_TELEMETRY_RESPONSE'}
