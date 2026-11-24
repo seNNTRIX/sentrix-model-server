@@ -16,7 +16,7 @@ import pandas as pd
 from sentrix_features import FeatureUnavailable, InsufficientMetricSamples, finish_window, prepare_metric_window
 from sentrix_features.frozen.schema import CANDIDATES
 
-CAUSE_ROUTING = 'observed-path-v1'
+CAUSE_ROUTING = ('observed-path-v1', 'observed-path-v2')
 
 class Telemetry:
     def __init__(self, config_path, models, transport=None, *, load_references=True):
@@ -37,7 +37,7 @@ class Telemetry:
             if 'rankCallTails' in item and (type(item['rankCallTails']) is not bool
                     or (item['rankCallTails'] and not item.get('requireOperationalEvidence'))):
                 raise ValueError('Tail ranking needs live operational evidence')
-            if 'causeRouting' in item and (item['causeRouting'] != CAUSE_ROUTING or not item.get('rankCallTails')):
+            if 'causeRouting' in item and (item['causeRouting'] not in CAUSE_ROUTING or not item.get('rankCallTails')):
                 raise ValueError('Cause routing needs live evidence and measured call tails')
             for name in ('prometheus','tempo','loki'):
                 u=urlsplit(item[name])
@@ -155,6 +155,8 @@ class Telemetry:
             unavailable = {}
             if return_edges and item.get('requireOperationalEvidence'):
                 unavailable = self.unavailable_windows(get, item['namespace'], end, offsets)
+            throttled = (self.throttled_windows(get, item['namespace'], end, offsets)
+                         if return_edges and route_causes == 'observed-path-v2' else {})
             metric_windows = []
             for offset in offsets:
                 window_end = end - offset
@@ -200,7 +202,10 @@ class Telemetry:
                 evidence = symptom(entry, baseline, start-offset, end-offset, (len(windows)-1, stats), bundle['edges'])
                 tails = call_tails(calls, reference_p99, start-offset, end-offset)
                 if route_causes:
-                    bundle['cpuPressure'] = high_cpu(stats, len(windows)-1)
+                    direct_cpu = throttled.get(offset, {})
+                    bundle['cpuPressure'] = high_cpu(stats, len(windows)-1, direct_cpu)
+                    if direct_cpu:
+                        bundle['throttledServices'] = sorted(direct_cpu.keys() & bundle['cpuPressure'].keys())
                     paths = measured_paths(calls, reference_paths, start-offset, end-offset)
                     for edge in bundle['edges']:
                         proof = paths.get((edge['source'], edge['target']))
@@ -247,20 +252,57 @@ class Telemetry:
             return {}
 
     @staticmethod
-    def expressions(ns):
+    def throttled_windows(get, namespace, end, offsets):
+        """Require fresh CPU and CFS evidence at both 5-second samples before a window closes."""
+        last = int(end) - 1
+        query = Telemetry.expressions(namespace, throttled_cpu=True)['throttled_cpu_limit_ratio']
+        try:
+            result = get('prometheus', '/api/v1/query_range', {
+                'query':query, 'start':last-max(offsets)-5, 'end':last-min(offsets), 'step':5})
+        except FeatureUnavailable:
+            return {}
+        if result.get('status') != 'success' or result.get('warnings') or result.get('infos'):
+            return {}
+        by_window = {}
+        for row in result['data']['result']:
+            service = row.get('metric', {}).get('deployment')
+            if service not in CANDIDATES:
+                continue
+            samples = {}
+            for timestamp, value in row['values']:
+                ratio = float(value)
+                if math.isfinite(ratio) and ratio >= .8:
+                    samples[timestamp] = ratio
+            for offset in offsets:
+                t = last - offset
+                if t in samples and t-5 in samples:
+                    by_window.setdefault(offset, {})[service] = min(samples[t], samples[t-5])
+        return by_window
+
+    @staticmethod
+    def expressions(ns, *, throttled_cpu=False):
         labels='namespace="'+ns+'"'
         owners='max by(namespace,pod,replicaset)(label_replace(kube_pod_owner{'+labels+',owner_kind="ReplicaSet",owner_is_controller="true"},"replicaset","$1","owner_name","(.+)"))'
         deployments='max by(namespace,replicaset,deployment)(label_replace(kube_replicaset_owner{'+labels+',owner_kind="Deployment",owner_is_controller="true",owner_name=~"'+'|'.join(CANDIDATES)+'"},"deployment","$1","owner_name","(.+)"))'
         join='('+owners+' * on(namespace,replicaset) group_left(deployment) '+deployments+')'
         def deploy(expr):
             return 'sum by(deployment)(('+expr+') * on(namespace,pod) group_left(deployment) '+join+')'
-        def metric(name,rate=False):
+        def metric(name,fn=None,window='60s'):
             selector=name+'{'+labels+',pod!="",container!="",container!="POD"}'
-            value='rate('+selector+'[60s])' if rate else selector
+            value=f'{fn}({selector}[{window}])' if fn else selector
             return 'sum by(namespace,pod)(max by(namespace,pod,container)(('+value+') and (time()-timestamp('+selector+')<5)))'
-        cpu=deploy(metric('container_cpu_usage_seconds_total',True))
+        cpu=deploy(metric('container_cpu_usage_seconds_total','rate'))
         memory=deploy(metric('container_memory_working_set_bytes'))
         limits={r:deploy('sum by(namespace,pod)(max by(namespace,pod,container)(kube_pod_container_resource_limits{'+labels+',resource="'+r+'"}))') for r in ('cpu','memory')}
+        if throttled_cpu:
+            short_cpu = deploy(metric('container_cpu_usage_seconds_total', 'irate', '15s'))
+            throttled = deploy(metric('container_cpu_cfs_throttled_periods_total', 'rate', '15s'))
+            periods = deploy(metric('container_cpu_cfs_periods_total', 'rate', '15s'))
+            ratio = f"({short_cpu}) / ({limits['cpu']}>0)"
+            # Positive usage alone also occurs in healthy, busy services. CFS measures enforced quota.
+            query = (f"({ratio} >= 0.8) and on(deployment) (({throttled}) / ({periods}) >= 0.2) "
+                     f"and on(deployment) ({periods} >= 2)")
+            return {'throttled_cpu_limit_ratio':query}
         result={'cpu_cores':cpu,'cpu_limit_ratio':'('+cpu+') / ('+limits['cpu']+'>0)','mem_limit_ratio':'('+memory+') / ('+limits['memory']+'>0)'}
         def network(name):
             selector=name+'{'+labels+',pod!="",interface!="lo"}'

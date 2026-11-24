@@ -187,6 +187,9 @@ def select_family(bundles, symptoms):
     if pressure:
         if len(pressure) == 1:
             service, (baseline, cpu) = next(iter(pressure.items()))
+            if service in current.get('throttledServices', ()):
+                return [], service, (f'분석 기준 · {service}의 평소 CPU 사용률은 한도의 {baseline:.0%}였습니다. '
+                                     f'최근 두 표본 모두 한도의 {cpu:.0%} 이상을 사용했고, CPU 할당 주기의 20% 이상에서 실행이 제한됐습니다.')
             return [], service, f'분석 기준 · {service}의 CPU 한도 대비 사용률이 {baseline:.0%}에서 {cpu:.0%}로 올랐습니다.'
         return [], None, '분석 기준 · 여러 서비스에서 CPU 포화가 관측되어 서비스별 지표를 비교했습니다.'
     paths = [edge for edge in current['edges'] if edge.get('pathEvidence')]

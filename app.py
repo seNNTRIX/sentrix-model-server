@@ -22,7 +22,7 @@ CONTRACT = 'sentrix-analysis-v1-draft'
 MODEL_VERSION = 're2ob-v2-freeze'
 # The actual ordered feature lists are exposed by /v1/schema, not the campaign YAML.
 FEATURE_VERSION = 're2ob-v0-rel18-all58'
-ROUTED_MODEL_SUFFIX = '-route1'
+ROUTING_SUFFIXES = {'observed-path-v1': '-route1', 'observed-path-v2': '-route2'}
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
@@ -138,7 +138,7 @@ class FrozenModels:
         from rca import candidates, measured_edge_candidates, node_candidates, select_family
         metadata = {'edges'} if symptoms is None else {'edges', 'unavailableDeployments'}
         if route_causes:
-            metadata.add('cpuPressure')
+            metadata.update(('cpuPressure', 'throttledServices'))
         inputs = [FeatureInput.model_validate({k: v for k, v in b.items() if k not in metadata}) for b in bundles]
         services = [self.observed_services(data, True) for data in inputs]
         scores = [self.detection_score(data) for data in inputs]
@@ -220,7 +220,7 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
     @app.get('/health')
     def health():
         m=app.state.models
-        routed = {env:m.model_version + ROUTED_MODEL_SUFFIX for env, cfg in app.state.telemetry.config.items()
+        routed = {env:m.model_version + ROUTING_SUFFIXES[cfg['causeRouting']] for env, cfg in app.state.telemetry.config.items()
                   if cfg.get('causeRouting')} if app.state.telemetry and not (feature_dir or os.environ.get('SENTRIX_FEATURE_DIR')) else {}
         return {'status':'UP','modelStatus':'READY','modelVersion':m.model_version,'featureSchemaVersion':FEATURE_VERSION,
                 'environmentModelVersions':routed,
@@ -280,10 +280,16 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
     def analyse(request: Request):
         models=app.state.models
         root=feature_dir or os.environ.get('SENTRIX_FEATURE_DIR')
-        route_causes = request.modelVersion == models.model_version + ROUTED_MODEL_SUFFIX
-        route_config = app.state.telemetry.config.get(str(request.environmentId), {}) if app.state.telemetry else {}
-        allowed_routing = route_causes and bool(route_config.get('causeRouting')) and not root
-        if (request.modelVersion != models.model_version and not allowed_routing) or request.featureSchemaVersion != FEATURE_VERSION:
+        route_causes = False
+        if request.modelVersion != models.model_version:
+            config = app.state.telemetry.config.get(str(request.environmentId), {}) if app.state.telemetry and not root else {}
+            enabled = config.get('causeRouting')
+            route_causes = next((policy for policy, suffix in ROUTING_SUFFIXES.items()
+                                 if request.modelVersion == models.model_version + suffix), None)
+            compatible = enabled == 'observed-path-v2' and route_causes == 'observed-path-v1'
+            if not route_causes or (route_causes != enabled and not compatible):
+                raise HTTPException(409,'Model or feature version mismatch')
+        if request.featureSchemaVersion != FEATURE_VERSION:
             raise HTTPException(409,'Model or feature version mismatch')
         result=request.model_dump(mode='json')
         result.update(decision='ABSTAIN',score=None,candidates=[],abstainReason='FEATURE_INPUT_UNAVAILABLE')
@@ -294,7 +300,7 @@ def create_app(model_dir=None, feature_dir=None, calibration_file=None):
                     bundles=app.state.telemetry.prepare_windows(request,(10,0),return_edges=True,route_causes=route_causes)
                     symptoms = ([bundle.pop('operationalSymptom') for bundle in bundles]
                                 if 'operationalSymptom' in bundles[0] else None)
-                    result.update(models.decide(bundles, symptoms, route_causes=route_causes))
+                    result.update(models.decide(bundles, symptoms, route_causes=bool(route_causes)))
                     if symptoms is not None:
                         logging.getLogger('uvicorn.error').info('Operational evidence job=%s windows=%s', request.jobId, symptoms)
                     logging.getLogger('uvicorn.error').info('Inference job=%s end=%s score=%s decision=%s', request.jobId, request.windowEnd.isoformat(), result['score'], result['decision'])

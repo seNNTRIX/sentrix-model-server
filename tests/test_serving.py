@@ -190,26 +190,35 @@ class ServingTests(unittest.TestCase):
 
     def test_versioned_cause_routing_is_environment_scoped(self):
         from unittest.mock import patch
-        from app import ROUTED_MODEL_SUFFIX
         cfg = dict(namespace='sentrix', prometheus='http://prom', tempo='http://tempo', loki='http://loki',
                    baselineStart='2025-01-01T00:00:00Z', baselineEnd='2025-01-01T00:05:00Z', baselineApproved=True,
                    httpEntryService='frontend', requireOperationalEvidence=True, rankCallTails=True)
-        routed = MODEL_VERSION + ROUTED_MODEL_SUFFIX
+        route1, route2 = MODEL_VERSION + '-route1', MODEL_VERSION + '-route2'
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'sources.json'
-            path.write_text(json.dumps({'1':dict(cfg, causeRouting='observed-path-v1'),'2':cfg}))
+            path.write_text(json.dumps({'1':dict(cfg, causeRouting='observed-path-v1'), '2':cfg,
+                                        '3':dict(cfg, causeRouting='observed-path-v2')}))
             with patch.dict('os.environ',{'SENTRIX_TELEMETRY_CONFIG':str(path)}), TestClient(create_app(MODEL_DIR)) as client:
-                self.assertEqual(client.get('/health').json()['environmentModelVersions'],{'1':routed})
-                request = {**self.request(),'modelVersion':routed}
-                self.assertEqual(client.post('/v1/analyses',json={**request,'environmentId':2}).status_code,409)
+                self.assertEqual(client.get('/health').json()['environmentModelVersions'],{'1':route1, '3':route2})
                 with patch('telemetry.Telemetry.prepare_windows', side_effect=lambda *a, **kw: [
                          dict(self.features_with_edges(),operationalSymptom=False) for _ in range(2)]) as prepare:
-                    response = client.post('/v1/analyses',json=request)
-                    self.assertEqual(response.status_code,200)
-                    self.assertEqual(response.json()['modelVersion'],routed)
-                    self.assertTrue(prepare.call_args.kwargs['route_causes'])
-                    self.assertEqual(client.post('/v1/analyses',json=self.request()).status_code,200)
-                    self.assertFalse(prepare.call_args.kwargs['route_causes'])
+                    for env, version, policy in ((1, MODEL_VERSION, False), (2, MODEL_VERSION, False), (3, MODEL_VERSION, False),
+                                                 (1, route1, 'observed-path-v1'), (3, route1, 'observed-path-v1'),
+                                                 (3, route2, 'observed-path-v2')):
+                        with self.subTest(env=env, version=version):
+                            body={**self.request(),'environmentId':env,'modelVersion':version}
+                            response=client.post('/v1/analyses',json=body)
+                            self.assertEqual(response.status_code,200)
+                            self.assertEqual(response.json()['modelVersion'],version)
+                            self.assertEqual(prepare.call_args.kwargs['route_causes'],policy)
+                    prepare.reset_mock()
+                    for env, version in ((1,route2),(2,route1),(2,route2),(4,route2),(3,MODEL_VERSION+'-route3')):
+                        self.assertEqual(client.post('/v1/analyses',json={**self.request(),'environmentId':env,'modelVersion':version}).status_code,409)
+                    prepare.assert_not_called()
+            with patch.dict('os.environ',{'SENTRIX_TELEMETRY_CONFIG':str(path)}), TestClient(create_app(MODEL_DIR, feature_dir=folder)) as client:
+                self.assertEqual(client.get('/health').json()['environmentModelVersions'],{})
+                for version in (route1, route2):
+                    self.assertEqual(client.post('/v1/analyses',json={**self.request(),'environmentId':3,'modelVersion':version}).status_code,409)
 
     def test_confirmed_single_outage_precedes_statistical_candidates_even_outside_top_three(self):
         from rca import candidates

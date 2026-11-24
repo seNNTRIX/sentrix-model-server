@@ -28,6 +28,30 @@ class LiveEvidenceTests(unittest.TestCase):
         self.assertEqual(high_cpu(stats,4), {'paymentservice':(.03,.94)})
         stats[(4,'paymentservice')]['cpu_limit_ratio_n'] = 2
         self.assertEqual(high_cpu(stats,4), {})
+
+    def test_throttling_requires_two_fresh_samples_and_a_baseline_rise(self):
+        from telemetry import Telemetry
+        def get(provider, path, params):
+            self.assertEqual((params['start'], params['end'], params['step']), (134, 149, 5))
+            self.assertIn('irate(container_cpu_usage_seconds_total', params['query'])
+            self.assertIn('container_cpu_cfs_throttled_periods_total', params['query'])
+            self.assertIn('container_cpu_cfs_periods_total', params['query'])
+            self.assertIn('>= 0.2', params['query'])
+            return {'status':'success', 'data':{'result':[
+                {'metric':{'deployment':'productcatalogservice'}, 'values':[[144,'.995'],[149,'1.007']]},
+                {'metric':{'deployment':'frontend'}, 'values':[[139,'.95'], [149,'.99']]},
+                {'metric':{'deployment':'paymentservice'}, 'values':[[144,'NaN'], [149,'.99']]}]}}
+        short = Telemetry.throttled_windows(get, 'sentrix', 150, (10,0))
+        self.assertEqual(short, {0:{'productcatalogservice':.995}})
+        service = 'productcatalogservice'
+        stats = {(i,service):{'cpu_limit_ratio_n':6, 'cpu_limit_ratio_mean':.0099} for i in range(5)}
+        stats[(4,service)]['cpu_limit_ratio_mean'] = .0237
+        self.assertEqual(high_cpu(stats,4), {})
+        self.assertEqual(high_cpu(stats,4,short[0]), {service:(.0099,.995)})
+        for i in range(4):
+            stats[(i,service)]['cpu_limit_ratio_mean'] = .92
+        self.assertEqual(high_cpu(stats,4,short[0]), {})
+
     def test_unavailable_window_requires_observed_zero_and_exact_timestamp(self):
         from telemetry import Telemetry
         def get(provider, path, params):

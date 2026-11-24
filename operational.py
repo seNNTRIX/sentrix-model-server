@@ -123,14 +123,19 @@ def measured_paths(calls, reference, start, end):
     return paths
 
 
-def high_cpu(stats, index):
+def high_cpu(stats, index, throttled=None):
     pressure = {}
+    short_readings = throttled or {}
     for service in CANDIDATES:
         row = stats.get((index, service), {})
-        current = row.get('cpu_limit_ratio_mean')
+        current = short_readings.get(service)
+        if current is None and row.get('cpu_limit_ratio_n', 0) >= 4:
+            current = row.get('cpu_limit_ratio_mean')
+        if current is None or current < .8:
+            continue
         reference = [v['cpu_limit_ratio_mean'] for (i, s), v in stats.items()
                      if i != index and s == service and v.get('cpu_limit_ratio_n', 0) >= 4]
-        if row.get('cpu_limit_ratio_n', 0) >= 4 and current >= .8 and len(reference) >= 4:
+        if len(reference) >= 4:
             baseline = median(reference)
             if current - baseline >= .20:
                 pressure[service] = (baseline, current)
